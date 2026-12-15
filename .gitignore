@@ -1,0 +1,24 @@
+# Windows build and release artifacts
+*.exe
+*.dll
+*.pdb
+*.zip
+bin/
+obj/
+dist/
+.vs/
+*.user
+*.suo
+
+# Local data and credentials
+.codex/
+astra-prompt/
+auth.json
+preferences.xml*
+models_cache.json
+*.sqlite*
+*.log
+*.tmp
+.env*
+Thumbs.db
+Desktop.ini
