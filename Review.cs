@@ -277,15 +277,22 @@ namespace AstraPrompt
         }
         private async Task Replace()
         {
+            if (applying || pending!=null) return;
             applying=true;
             RefreshActions();
             string result=Composer.Clean(after.Text);
+            Say("正在核对原输入框并回填编辑后的内容…");
             try
             {
                 await target.Apply(original,result);
                 if (Applied != null) Applied(original,result);
                 applying=false;
                 Close();
+            }
+            catch (System.Windows.Automation.ElementNotAvailableException)
+            {
+                Activate();
+                Say("原输入框已刷新，编辑稿已保留。请返回原聊天后重试或复制。",true);
             }
             catch (Exception ex) { Activate(); Say(ex.Message,true); }
             finally { applying=false; if (!IsDisposed) RefreshActions(); }

@@ -18,6 +18,7 @@ namespace AstraPrompt
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
         [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out int id);
         [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+        [DllImport("user32.dll")] private static extern IntPtr GetClipboardOwner();
         [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
         [DllImport("user32.dll", SetLastError=true)] private static extern uint SendInput(uint count, Input[] inputs, int size);
         // x64 的 INPUT 联合体从第 8 字节开始。只指定总长度不能对齐 KEYBDINPUT。
@@ -125,12 +126,40 @@ namespace AstraPrompt
             return null;
         }
 
-        private TextPattern TextProvider { get { return (TextPattern)Editor.GetCurrentPattern(TextPattern.Pattern); } }
+        // Chromium 在窗口失焦、重新渲染后可能暂时撤销 TextPattern。
+        private TextPattern TextProvider
+        {
+            get
+            {
+                object pattern;
+                return Editor.TryGetCurrentPattern(TextPattern.Pattern,out pattern) ? pattern as TextPattern : null;
+            }
+        }
         internal static string Clean(string s) { return s.Replace("\r\n","\n").Replace('\r','\n').TrimEnd('\n'); }
+        private string ReadText()
+        {
+            try
+            {
+                var text=TextProvider;
+                if (text!=null) return Clean(text.DocumentRange.GetText(-1));
+            }
+            catch (InvalidOperationException) { }
+            catch (NotSupportedException) { }
+            try
+            {
+                object value;
+                if (Editor.TryGetCurrentPattern(ValuePattern.Pattern,out value))
+                    return Clean(((ValuePattern)value).Current.Value ?? "");
+            }
+            catch (InvalidOperationException) { }
+            catch (NotSupportedException) { }
+            return null;
+        }
         internal string Draft()
         {
-            string raw = TextProvider.DocumentRange.GetText(-1);
-            return Clean(raw);
+            var value=ReadText();
+            if (value==null) throw new InvalidOperationException("暂时无法读取草稿，请点一下原输入框后重试。");
+            return value;
         }
 
         internal string RecentText()
@@ -152,17 +181,56 @@ namespace AstraPrompt
             return notes.ToString(Math.Max(0, notes.Length - 1800), Math.Min(1800, notes.Length));
         }
 
-        private void CheckTarget(string original)
+        // 使用打开预览时的窗口、会话容器和编辑器标识，不能按当前焦点改投其他输入框。
+        private bool Reconnect()
         {
-            var live = Locate(Window, Desktop);
-            if (live == null || live.Identity != Identity || live.Draft() != original)
-                throw new InvalidOperationException("聊天或草稿已变化，请复制优化稿，或返回输入框重新优化。");
+            var root=UI.FromHandle(Window);
+            foreach (UI edit in root.FindAll(TreeScope.Descendants,EditFilter))
+            {
+                if (edit.Current.IsOffscreen || !edit.Current.ClassName.Split(' ').Contains("ProseMirror")) continue;
+                var group=Parent(edit);
+                var thread=group==null ? null : Parent(group);
+                if (thread==null || Window+"/"+IdentityOf(thread)+"/"+IdentityOf(edit)!=Identity) continue;
+                Editor=edit;
+                Thread=thread;
+                return true;
+            }
+            return false;
+        }
+
+        private async Task FocusOriginal(string original)
+        {
+            SetForegroundWindow(Window);
+            for (int n=0;n<12 && GetForegroundWindow()!=Window;n++) await Task.Delay(50);
+            if (GetForegroundWindow()!=Window) throw new InvalidOperationException("无法激活原窗口，请返回原聊天后重试。");
+            for (int n=0;n<10;n++)
+            {
+                if (GetForegroundWindow()!=Window) break;
+                try
+                {
+                    if (Reconnect())
+                    {
+                        if (!Editor.Current.HasKeyboardFocus) Editor.SetFocus();
+                        await Task.Delay(60);
+                        if (GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus) continue;
+                        var current=ReadText();
+                        if (current!=null)
+                        {
+                            if (current!=original) throw new InvalidOperationException("原草稿已变化，已停止回填。编辑后的内容仍可复制。");
+                            return;
+                        }
+                    }
+                }
+                catch (ElementNotAvailableException) { }
+                await Task.Delay(50);
+            }
+            throw new InvalidOperationException("无法核对原输入框，请切回原聊天，点一下输入框后再点「采用」。");
         }
 
         private void SendShortcut(Keys key)
         {
             if (GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus)
-                throw new InvalidOperationException("输入框已失去焦点，请重新点击替换。");
+                throw new InvalidOperationException("输入框已失去焦点，请重新点击「采用」。");
             if (new[] {16,17,18,91,92}.Any(k => GetAsyncKeyState(k) < 0))
                 throw new InvalidOperationException("请松开修饰键，再试一次。");
             const uint keyboard=1, keyUp=2;
@@ -176,37 +244,58 @@ namespace AstraPrompt
                 throw new InvalidOperationException("Windows 未完整接收按键，请检查输入焦点后重试。");
         }
 
-        private bool SelectedDraft(string original)
+        private bool? SelectedDraft(string original)
         {
-            var ranges=TextProvider.GetSelection();
-            return ranges.Length==1 && Clean(ranges[0].GetText(-1))==original;
+            try
+            {
+                var text=TextProvider;
+                if (text==null || text.SupportedTextSelection==SupportedTextSelection.None) return null;
+                var ranges=text.GetSelection();
+                return ranges.Length==1 && Clean(ranges[0].GetText(-1))==original;
+            }
+            catch (InvalidOperationException) { return null; }
+            catch (NotSupportedException) { return null; }
+        }
+
+        private static bool Embedded(UI e)
+        {
+            var type=e.Current.ControlType;
+            return type==CT.Hyperlink || type==CT.Button || type==CT.Image;
+        }
+
+        private bool HasEmbeddedContent()
+        {
+            if (Editor.FindAll(TreeScope.Descendants,new OrCondition(ButtonFilter,
+                new PropertyCondition(UI.ControlTypeProperty,CT.Hyperlink),
+                new PropertyCondition(UI.ControlTypeProperty,CT.Image))).Count>0) return true;
+            try
+            {
+                var text=TextProvider;
+                return text!=null && text.DocumentRange.GetChildren().Any(Embedded);
+            }
+            catch (InvalidOperationException) { return false; }
+            catch (NotSupportedException) { return false; }
+        }
+
+        private bool CanPaste(string original,bool verifiedCopy,uint sequence)
+        {
+            if (GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus || Draft()!=original) return false;
+            bool? selected=SelectedDraft(original);
+            return (selected ?? verifiedCopy) && sequence==GetClipboardSequenceNumber();
         }
 
         internal async Task Apply(string original, string replacement)
         {
             replacement=Clean(replacement);
             if (replacement==original) throw new InvalidOperationException("优化稿和原文相同，无需替换。");
-            CheckTarget(original);
-            if (original.Contains("\uFFFC") || TextProvider.DocumentRange.GetChildren().Any(e =>
-                e.Current.ControlType == CT.Hyperlink || e.Current.ControlType == CT.Button || e.Current.ControlType == CT.Image))
+            await FocusOriginal(original);
+            if (original.Contains("\uFFFC") || HasEmbeddedContent())
                 throw new InvalidOperationException("草稿含嵌入对象，请复制优化稿并手动保留引用。");
-            SetForegroundWindow(Window);
-            await Task.Delay(120);
-            if (GetForegroundWindow() != Window) throw new InvalidOperationException("无法聚焦目标窗口，请用复制功能。");
-            Editor.SetFocus();
-            await Task.Delay(90);
-            CheckTarget(original);
-            try { TextProvider.DocumentRange.Select(); }
-            catch (InvalidOperationException) { /* 部分编辑器只支持通过键盘全选。 */ }
-            catch (NotSupportedException) { }
-            await Task.Delay(80);
-            if (!SelectedDraft(original))
+            SendShortcut(Keys.A);
+            for (int n=0;n<8;n++)
             {
-                CheckTarget(original);
-                SendShortcut(Keys.A);
-                await Task.Delay(100);
-                if (!SelectedDraft(original))
-                    throw new InvalidOperationException("未能选中完整草稿，请复制优化稿。");
+                await Task.Delay(40);
+                if (SelectedDraft(original)!=false) break;
             }
             uint prior = GetClipboardSequenceNumber();
             var old = Clipboard.GetDataObject();
@@ -219,29 +308,52 @@ namespace AstraPrompt
                     throw new InvalidOperationException("剪贴板格式特殊，已保留其内容。可选择复制优化稿。");
                 backup.SetData(fmt, false, data);
             }
-            if (prior != GetClipboardSequenceNumber() || GetForegroundWindow() != Window || !Editor.Current.HasKeyboardFocus || Draft() != original || !SelectedDraft(original))
+            if (prior != GetClipboardSequenceNumber() || GetForegroundWindow() != Window || !Editor.Current.HasKeyboardFocus || Draft() != original)
                 throw new InvalidOperationException("输入焦点、剪贴板或草稿已变化，请重试。");
-            Clipboard.SetText(replacement.Replace("\r\n", "\n").Replace("\n", "\r\n"));
-            uint mine = GetClipboardSequenceNumber();
+            uint mine=prior;
+            bool modified=false;
             try
             {
-                if (Draft()!=original || !SelectedDraft(original) || mine!=GetClipboardSequenceNumber())
+                // 部分编辑器仅提供 ValuePattern。用原窗口的复制结果核对选区，核对失败绝不粘贴。
+                bool? selected=SelectedDraft(original);
+                if (selected==false) throw new InvalidOperationException("未选中完整原稿，已取消回填。");
+                bool copied=!selected.HasValue;
+                if (copied)
+                {
+                    SendShortcut(Keys.C);
+                    for (int n=0;n<12 && GetClipboardSequenceNumber()==prior;n++) await Task.Delay(40);
+                    mine=GetClipboardSequenceNumber();
+                    if (mine==prior || ProcessId(GetClipboardOwner())!=ProcessId(Window))
+                        throw new InvalidOperationException("无法验证原窗口的选区，已取消回填。");
+                    modified=true;
+                    if (!Clipboard.ContainsText() || Clean(Clipboard.GetText())!=original)
+                        throw new InvalidOperationException("未选中完整原稿，已取消回填。");
+                }
+                if (!Reconnect() || !CanPaste(original,copied,mine))
+                    throw new InvalidOperationException("原稿、选区或剪贴板已变化，已取消回填。");
+                Clipboard.SetText(replacement.Replace("\n","\r\n"));
+                mine=GetClipboardSequenceNumber();
+                modified=true;
+                if (!CanPaste(original,copied,mine))
                     throw new InvalidOperationException("原稿、选区或剪贴板已变化，已取消回填。");
                 SendShortcut(Keys.V);
-                for (int n = 0; n < 15; ++n)
+                int matches=0;
+                for (int n = 0; n < 20; ++n)
                 {
                     await Task.Delay(100);
-                    if (replacement == Draft())
+                    try
                     {
-                        await Task.Delay(100);
-                        if (replacement == Draft()) return;
+                        if (n%4==0 && !Reconnect()) break;
+                        matches=ReadText()==replacement ? matches+1 : 0;
+                        if (matches==2) return;
                     }
+                    catch (ElementNotAvailableException) { matches=0; }
                 }
                 throw new InvalidOperationException("未能确认完整回填，请核对输入框。原文和优化稿仍可复制。");
             }
             finally
             {
-                if (mine == GetClipboardSequenceNumber())
+                if (modified && mine == GetClipboardSequenceNumber())
                 {
                     if (formats.Length == 0) Clipboard.Clear();
                     else Clipboard.SetDataObject(backup, true, 5, 40);
