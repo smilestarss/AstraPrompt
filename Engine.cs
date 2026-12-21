@@ -223,7 +223,14 @@ namespace AstraPrompt
             return error;
         }
 
-        internal static async Task<string> Rewrite(string cli, Preferences prefs, string input, CancellationToken cancel)
+        internal sealed class RewriteProgress
+        {
+            internal readonly string Stage, Preview;
+            internal RewriteProgress(string stage, string preview=null) { Stage=stage; Preview=preview; }
+        }
+
+        internal static async Task<string> Rewrite(string cli, Preferences prefs, string input, CancellationToken cancel,
+            IProgress<RewriteProgress> progress)
         {
             if (!System.Text.RegularExpressions.Regex.IsMatch(prefs.Model, @"\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}\z"))
                 throw new ArgumentException("请检查模型标识。");
@@ -262,11 +269,11 @@ namespace AstraPrompt
                 deadline.CancelAfter(TimeSpan.FromMinutes(3));
                 var diagnostics = LastError(process.StandardError);
                 string result = null;
-                string failure = null;
                 try
                 {
                     byte[] data = utf8.GetBytes(input);
-                    using (var stdin = process.StandardInput.BaseStream) await stdin.WriteAsync(data, 0, data.Length);
+                    using (var stdin = process.StandardInput.BaseStream) await stdin.WriteAsync(data, 0, data.Length).ConfigureAwait(false);
+                    progress.Report(new RewriteProgress("正在建立会话"));
                     var parser = new DataContractJsonSerializer(typeof(ResponseEvent));
                     string line;
                     while ((line=await process.StandardOutput.ReadLineAsync().ConfigureAwait(false))!=null)
@@ -275,9 +282,23 @@ namespace AstraPrompt
                         ResponseEvent entry;
                         using (var stream=new MemoryStream(utf8.GetBytes(line)))
                             entry=(ResponseEvent)parser.ReadObject(stream);
+                        if (deadline.IsCancellationRequested) break;
+                        if (entry.Type=="thread.started") progress.Report(new RewriteProgress("会话已建立，正在提交草稿"));
+                        if (entry.Type=="turn.started") progress.Report(new RewriteProgress("等待模型返回优化稿"));
+                        if (entry.Type=="error" && entry.Message!=null && entry.Message.StartsWith("Reconnecting",StringComparison.OrdinalIgnoreCase))
+                            progress.Report(new RewriteProgress("连接中断，正在重连"));
                         if (entry.Type=="item.completed" && entry.Item!=null && entry.Item.Type=="agent_message"
-                            && entry.Item.Phase!="commentary") result=(entry.Item.Text ?? "").Trim();
-                        if (entry.Type=="turn.failed" && entry.Error!=null) failure=entry.Error.Message;
+                            && entry.Item.Phase!="commentary")
+                        {
+                            result=(entry.Item.Text ?? "").Trim();
+                            if (result.Length>0) progress.Report(new RewriteProgress("已收到优化稿，等待完成确认",result));
+                        }
+                        if (entry.Type=="turn.failed")
+                        {
+                            var failure=entry.Error==null ? null : entry.Error.Message;
+                            throw new InvalidOperationException(string.IsNullOrEmpty(failure) ? "本轮优化失败，请重试。" :
+                                failure.Substring(0,Math.Min(failure.Length,180)));
+                        }
                         // 此时模型已完成输出，CLI 还可能花几秒钟清理会话。
                         if (entry.Type=="turn.completed" && !string.IsNullOrEmpty(result) && !deadline.IsCancellationRequested)
                             return result;
@@ -286,8 +307,7 @@ namespace AstraPrompt
                 catch (IOException) { if (!deadline.IsCancellationRequested) throw; }
                 cancel.ThrowIfCancellationRequested();
                 if (deadline.IsCancellationRequested) throw new TimeoutException("优化超过 3 分钟，请稍后重试。");
-                string error = await diagnostics;
-                string reason = failure ?? error;
+                string reason = await diagnostics;
                 throw new InvalidOperationException(string.IsNullOrEmpty(reason) ? "Codex 未完成改写，请检查登录状态、模型和网络。" : reason.Substring(0, Math.Min(reason.Length, 180)));
             }
         }

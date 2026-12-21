@@ -57,6 +57,9 @@ namespace AstraPrompt
         };
         private string ReferenceText { get { return includeContext.Checked ? notes.Text : ""; } }
         private readonly Stopwatch elapsed = new Stopwatch();
+        private readonly Label outputLabel = Caption("优化稿  ·  可直接编辑");
+        private string stage;
+        private int stageStart;
         private readonly System.Windows.Forms.Timer clock = new System.Windows.Forms.Timer { Interval=500 };
         private bool changingModel;
         private readonly FlowLayoutPanel bar = new FlowLayoutPanel { Dock=DockStyle.Fill, WrapContents=false };
@@ -97,7 +100,7 @@ namespace AstraPrompt
             layout.SetColumnSpan(top,2);
             var originalLabel=Caption("原始草稿");
             layout.Controls.Add(originalLabel,0,1);
-            layout.Controls.Add(Caption("优化稿  ·  可直接编辑"),1,1);
+            layout.Controls.Add(outputLabel,1,1);
             before.Text=WindowsLines(draft);
             var originalArea=Surface(before);
             layout.Controls.Add(originalArea,0,2);
@@ -159,8 +162,14 @@ namespace AstraPrompt
                 AddNotes(() => Engine.ProjectNotes(prefs.Project));
             };
             clear.Click += delegate { notes.Clear(); };
-            run.Click += async delegate { if (pending != null) pending.Cancel(); else await Generate(); };
-            clock.Tick += delegate { Say("正在优化  ·  " + prefs.Model + "  ·  " + elapsed.Elapsed.TotalSeconds.ToString("F0") + " 秒"); };
+            run.Click += async delegate {
+                if (pending==null) { await Generate(); return; }
+                clock.Stop();
+                run.Enabled=false;
+                Say("正在取消优化…");
+                pending.Cancel();
+            };
+            clock.Tick += delegate { ShowElapsed(); };
             copy.Click += delegate {
                 try { Clipboard.SetText(after.Text); Say("已复制优化稿。"); } catch (Exception ex) { Say(ex.Message,true); }
             };
@@ -247,22 +256,55 @@ namespace AstraPrompt
             foreach (Control control in bar.Controls)
                 if (control is Button || control==includeContext) control.Enabled=idle;
         }
+        private void ShowElapsed()
+        {
+            if (pending==null || pending.IsCancellationRequested) return;
+            int seconds=(int)elapsed.Elapsed.TotalSeconds;
+            Say(stage + "  ·  本阶段 " + (seconds-stageStart) + " 秒  ·  共 " + seconds + " 秒"
+                + (seconds>=15 ? "  ·  可随时取消，原稿已保留。超时上限 3 分钟。" : ""));
+        }
+
         private async Task Generate()
         {
-            pending=new CancellationTokenSource();
+            var operation=new CancellationTokenSource();
+            pending=operation;
+            string previous=after.Text;
+            bool previewing=false, completed=false;
             changingModel=false;
+            stage="正在启动 Codex";
+            stageStart=0;
             elapsed.Restart();
             clock.Start();
             run.Text="取消优化";
+            outputLabel.Text=previous.Length==0 ? "优化稿  ·  等待结果" : "上次的优化稿  ·  正在重新优化";
             RefreshActions();
-            Say("正在用 " + prefs.Model + " 优化原始草稿…");
+            ShowElapsed();
+            var progress=new Progress<Engine.RewriteProgress>(update => {
+                if (IsDisposed || pending!=operation || operation.IsCancellationRequested) return;
+                if (stage!=update.Stage)
+                {
+                    stage=update.Stage;
+                    stageStart=(int)elapsed.Elapsed.TotalSeconds;
+                }
+                if (update.Preview!=null)
+                {
+                    previewing=true;
+                    outputLabel.Text="优化稿  ·  预览中，完成后可编辑";
+                    after.Text=WindowsLines(update.Preview);
+                }
+                ShowElapsed();
+            });
             try
             {
+                await Task.Yield();
+                operation.Token.ThrowIfCancellationRequested();
                 if (mode.SelectedIndex != prefs.Mode) { prefs.Mode=mode.SelectedIndex; prefs.Save(); }
                 string prompt=Engine.Instruction(original, mode.SelectedIndex, prefs.Custom, ReferenceText);
-                var result=await Engine.Rewrite(Engine.LocateCli(target.Desktop),prefs,prompt,pending.Token);
-                if (IsDisposed || pending.IsCancellationRequested) return;
+                var result=await Engine.Rewrite(Engine.LocateCli(target.Desktop),prefs,prompt,operation.Token,progress);
+                operation.Token.ThrowIfCancellationRequested();
+                if (IsDisposed) return;
                 after.Text=WindowsLines(result);
+                completed=true;
                 Say(prefs.Model + "  ·  " + elapsed.Elapsed.TotalSeconds.ToString("F1") + " 秒  ·  "
                     + (string.IsNullOrWhiteSpace(ReferenceText) ? "仅草稿" : "含上下文") + "  ·  采用后手动发送。");
             }
@@ -270,9 +312,16 @@ namespace AstraPrompt
             catch (Exception ex) { if (!IsDisposed) Say(ex.Message,true); }
             finally
             {
-                pending.Dispose();
                 pending=null;
-                if (!IsDisposed) { clock.Stop(); run.Text="重新优化"; RefreshActions(); }
+                operation.Dispose();
+                if (!IsDisposed)
+                {
+                    clock.Stop();
+                    if (previewing && !completed) after.Text=previous;
+                    outputLabel.Text="优化稿  ·  可直接编辑";
+                    run.Text="重新优化";
+                    RefreshActions();
+                }
             }
         }
         private async Task Replace()
@@ -284,8 +333,8 @@ namespace AstraPrompt
             Say("正在核对原输入框并回填编辑后的内容…");
             try
             {
-                await target.Apply(original,result);
-                if (Applied != null) Applied(original,result);
+                var written=await target.Apply(original,result);
+                if (Applied != null) Applied(original,written);
                 applying=false;
                 Close();
             }
