@@ -246,19 +246,28 @@ namespace AstraPrompt
                 WorkingDirectory = Path.GetTempPath(),
                 RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = utf8, StandardErrorEncoding = utf8,
-                Arguments = "exec --json --ignore-user-config --ephemeral --skip-git-repo-check --color never --sandbox read-only"
-                    + " --disable shell_tool --disable unified_exec --disable apps --disable plugins --disable hooks"
+                Arguments = " --disable shell_tool --disable unified_exec --disable apps --disable plugins --disable hooks"
                     + " -c web_search=disabled -c project_doc_max_bytes=0 -c approval_policy=never"
                     + " -c skills.include_instructions=false -c skills.bundled.enabled=false -c skills.max_context_tokens=1"
                     + " -c \"model_instructions_file=" + rules.Replace('\\','/') + "\""
-                    + " -c model_reasoning_effort=" + prefs.Effort + " -m " + prefs.Model
+                    + " -c model_reasoning_effort=" + prefs.Effort
             };
             // project_doc_max_bytes 只限制项目规则，全局 AGENTS.md 由 CLI 的主目录独立加载。
             start.EnvironmentVariables["CODEX_HOME"]=EditorHome;
             ModelNames(prefs.Model);
             if (models.Contains(prefs.Model) && File.Exists(CatalogPath) && File.GetLastWriteTimeUtc(CatalogPath)==catalogTime)
                 start.Arguments += " -c \"model_catalog_json=" + CatalogPath.Replace('\\','/') + "\"";
-            start.Arguments += " -";
+            string common=start.Arguments, model=prefs.Model, effort=prefs.Effort;
+            // app-server 没有 exec 的 --ignore-user-config。独立目录有自定义配置时维持原有隔离。
+            if (!File.Exists(Path.Combine(EditorHome,"config.toml")))
+            {
+                start.Arguments="app-server --stdio -c sandbox_mode=read-only -c analytics.enabled=false -c model="+model+common;
+                string answer=await OptimizerServer.TryRewrite(start,File.GetLastWriteTimeUtc(rules),model,effort,input,cancel,progress);
+                if (answer!=null) return answer;
+                progress.Report(new RewriteProgress("正在切换到单次调用"));
+            }
+            start.Arguments="exec --json --ignore-user-config --ephemeral --skip-git-repo-check --color never --sandbox read-only"
+                + common + " -m " + model + " -";
             cancel.ThrowIfCancellationRequested();
             using (var process = Process.Start(start))
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel))

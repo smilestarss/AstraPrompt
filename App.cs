@@ -368,6 +368,7 @@ namespace AstraPrompt
                     using (var badge=new Badge(settings)) Application.Run();
                 }
                 catch (Exception ex) { MessageBox.Show(ex.Message,"Astra 提示词优化"); }
+                finally { OptimizerServer.Shutdown(); }
             }
         }
     }
