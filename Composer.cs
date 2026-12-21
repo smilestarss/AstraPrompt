@@ -39,7 +39,10 @@ namespace AstraPrompt
         private bool singleEditor, hadFocus;
         internal Rectangle Space;
         internal string Identity;
-        private static readonly Condition EditFilter = new PropertyCondition(UI.ControlTypeProperty, CT.Edit);
+        private static readonly Condition EditFilter = new OrCondition(
+            new PropertyCondition(UI.ControlTypeProperty,CT.Edit),
+            new PropertyCondition(UI.ControlTypeProperty,CT.Document),
+            new PropertyCondition(UI.ClassNameProperty,"ProseMirror"));
         private static readonly Condition ButtonFilter = new PropertyCondition(UI.ControlTypeProperty, CT.Button);
         private static string IdentityOf(UI element) { return string.Join(".", element.GetRuntimeId()); }
         private static UI Parent(UI child) { return TreeWalker.ControlViewWalker.GetParent(child); }
@@ -64,67 +67,132 @@ namespace AstraPrompt
             }
         }
 
-        // 只用于悬浮按钮定位。读取草稿、替换和撤销仍完整检查目标。
+        // 长草稿的编辑器可能远高于窗口，顶部在屏幕外；只有当前获得焦点的编辑器可例外。
+        private static UI[] Editors(UI root)
+        {
+            return root.FindAll(TreeScope.Descendants,EditFilter).Cast<UI>()
+                .Where(e=>e.Current.ClassName.Split(' ').Contains("ProseMirror") &&
+                    (!e.Current.IsOffscreen || e.Current.HasKeyboardFocus))
+                .OrderByDescending(e=>e.Current.HasKeyboardFocus).ToArray();
+        }
+
+        // 滚动层可以动态插入或消失。标识使用稳定的聊天容器与编辑器，不能只数两层父节点。
+        private static UI FindThread(UI group)
+        {
+            var fallback=Parent(group);
+            var node=group;
+            for (int depth=0;node!=null && depth<9;depth++)
+            {
+                if (node.Current.ClassName.Contains("thread-scroll-container")) return node;
+                if (node.Current.ControlType==CT.Document) break;
+                node=depth==0 ? fallback : Parent(node);
+            }
+            return fallback;
+        }
+
+        private static string EditorId(IntPtr window,UI thread,UI edit)
+        {
+            return window+"/"+IdentityOf(thread)+"/"+IdentityOf(edit);
+        }
+
         internal bool StillInPlace()
         {
             try
             {
-                return singleEditor && !Editor.Current.IsOffscreen &&
+                return anchorButton!=null && singleEditor && !Editor.Current.IsOffscreen &&
                     Editor.Current.HasKeyboardFocus==hadFocus && Editor.Current.BoundingRectangle==editorBounds &&
                     !anchorButton.Current.IsOffscreen && anchorButton.Current.BoundingRectangle==anchorBounds;
             }
             catch (ElementNotAvailableException) { return false; }
         }
 
-        internal static Composer Locate(IntPtr window, string path)
+        private static int AnchorRank(UI button)
         {
-            if (window == IntPtr.Zero || path==null) return null;
-            var root = UI.FromHandle(window);
-            var bounds = root.Current.BoundingRectangle;
-            var candidates = root.FindAll(TreeScope.Descendants, EditFilter).Cast<UI>()
-                .Where(e => e.Current.ClassName.Split(' ').Contains("ProseMirror") && !e.Current.IsOffscreen)
-                .OrderByDescending(e => e.Current.HasKeyboardFocus).ToArray();
-            if (candidates.Length > 1 && !candidates[0].Current.HasKeyboardFocus) return null;
-            foreach (var edit in candidates)
+            var name=button.Current.Name;
+            if (name.Contains("权限") || name.Contains("完全访问") ||
+                name.IndexOf("permission",StringComparison.OrdinalIgnoreCase)>=0 ||
+                name.IndexOf("full access",StringComparison.OrdinalIgnoreCase)>=0) return 1;
+            if (name.Contains("添加文件") || name.IndexOf("add files",StringComparison.OrdinalIgnoreCase)>=0) return 2;
+            return 3;
+        }
+
+        private void PositionBadge(UI group,System.Windows.Rect bounds)
+        {
+            // 只在输入框附近查找工具栏，逐层裁剪出可见区域，不依赖滚动条位置。
+            var viewport=editorBounds;
+            viewport.Intersect(bounds);
+            for (int depth=0;group!=null && depth<6;depth++,group=Parent(group))
             {
-                var rect = edit.Current.BoundingRectangle;
-                if (rect.IsEmpty || !bounds.IntersectsWith(rect)) continue;
-                UI group = Parent(edit);
-                if (group == null) continue;
-                UI[] buttons = group.FindAll(TreeScope.Descendants, ButtonFilter).Cast<UI>()
-                    .Where(b => !b.Current.IsOffscreen && !b.Current.BoundingRectangle.IsEmpty).ToArray();
-                var anchor = buttons.FirstOrDefault(b => b.Current.Name.Contains("权限") ||
-                    b.Current.Name.IndexOf("permission", StringComparison.OrdinalIgnoreCase) >= 0);
-                if (anchor == null) anchor = buttons.FirstOrDefault(b => b.Current.Name.Contains("添加文件") ||
-                    b.Current.Name.IndexOf("add files", StringComparison.OrdinalIgnoreCase) >= 0);
-                if (anchor == null) continue;
-                var row = anchor.Current.BoundingRectangle;
-                double left = row.Right + 6;
-                double right = rect.Right;
-                foreach (var b in buttons.Select(b => b.Current.BoundingRectangle).OrderBy(b => b.Left))
+                if (group.Current.ControlType==CT.Document) break;
+                var outer=group.Current.BoundingRectangle;
+                if (!outer.IsEmpty && outer.IntersectsWith(viewport)) viewport.Intersect(outer);
+                var buttons=group.FindAll(TreeScope.Descendants,ButtonFilter).Cast<UI>()
+                    .Where(b=>!b.Current.IsOffscreen && !b.Current.BoundingRectangle.IsEmpty).ToArray();
+                var anchor=buttons.Where(b=>{
+                    var r=b.Current.BoundingRectangle;
+                    return r.Width>0 && r.Height>0 && bounds.IntersectsWith(r) &&
+                        r.Left>=viewport.Left-2*r.Height && r.Left<viewport.Left+viewport.Width*.6 &&
+                        r.Top>=viewport.Top-r.Height && r.Top<=viewport.Bottom+2*r.Height;
+                }).Select(b=>new {Button=b,Rank=AnchorRank(b)}).Where(b=>b.Rank<3)
+                  .OrderBy(b=>b.Rank).ThenBy(b=>Math.Abs(b.Button.Current.BoundingRectangle.Top-viewport.Bottom))
+                  .Select(b=>b.Button).FirstOrDefault();
+                if (anchor!=null)
                 {
-                    if (b.Bottom <= row.Top || b.Top >= row.Bottom || b.Right <= left) continue;
-                    if (b.Left - left >= row.Height * 2.5) { right = b.Left - 5; break; }
-                    left = b.Right + 5;
+                    anchorButton=anchor;
+                    anchorBounds=anchor.Current.BoundingRectangle;
+                    Space=FreeSpace(buttons,viewport,bounds,anchorBounds);
+                    return;
                 }
-                int height = (int)Math.Max(24, Math.Round(row.Height * .9));
-                int width = (int)Math.Min(right - left, Math.Round(height * 3.15));
-                if (width < height)
-                {
-                    left = rect.Left - height - 23;
-                    if (left < bounds.Left + 4) continue;
-                    width = height;
-                }
-                var area = new Rectangle((int)left, (int)Math.Round(row.Top + (row.Height - height) / 2), width, height);
-                if (!bounds.Contains(area.Left, area.Top) || !bounds.Contains(area.Right, area.Bottom)) continue;
-                var thread = Parent(group);
-                if (thread == null) continue;
-                return new Composer { Window = window, Desktop = path, Editor = edit, Thread = thread, Space = area,
-                    anchorButton=anchor, editorBounds=rect, anchorBounds=row,
-                    singleEditor=candidates.Length==1, hadFocus=edit.Current.HasKeyboardFocus,
-                    Identity = window + "/" + IdentityOf(thread) + "/" + IdentityOf(edit) };
+                if (group.Current.ClassName.Contains("thread-scroll-container")) break;
             }
-            return null;
+        }
+
+        private static Rectangle FreeSpace(UI[] buttons,System.Windows.Rect rect,System.Windows.Rect bounds,System.Windows.Rect row)
+        {
+            double left=row.Right+6, right=rect.Right;
+            int height=(int)Math.Max(24,Math.Round(row.Height*.9));
+            foreach (var b in buttons.Select(b=>b.Current.BoundingRectangle).OrderBy(b=>b.Left))
+            {
+                if (b.Bottom<=row.Top || b.Top>=row.Bottom || b.Right<=left) continue;
+                if (b.Left-left>=height*2.6+5) { right=Math.Min(right,b.Left-5); break; }
+                left=b.Right+5;
+            }
+            int width=(int)Math.Min(right-left,Math.Round(height*3.15));
+            if (width<height)
+            {
+                left=rect.Left-height-23;
+                if (left<bounds.Left+4) return Rectangle.Empty;
+                width=height;
+            }
+            var area=new Rectangle((int)left,(int)Math.Round(row.Top+(row.Height-height)/2),width,height);
+            return bounds.Contains(area.Left,area.Top) && bounds.Contains(area.Right,area.Bottom) ? area : Rectangle.Empty;
+        }
+
+        internal static Composer Locate(IntPtr window,string path)
+        {
+            if (window==IntPtr.Zero || path==null) return null;
+            var root=UI.FromHandle(window);
+            var bounds=root.Current.BoundingRectangle;
+            var candidates=Editors(root);
+            if (candidates.Length==0) return null;
+            var edit=candidates[0];
+            bool focused=edit.Current.HasKeyboardFocus;
+            if (candidates.Length>1 && !focused) return null;
+            var rect=edit.Current.BoundingRectangle;
+            if (!focused && (rect.IsEmpty || !bounds.IntersectsWith(rect))) return null;
+            UI group=Parent(edit);
+            if (group==null) return null;
+            var thread=FindThread(group);
+            if (thread==null) return null;
+            var result=new Composer { Window=window, Desktop=path, Editor=edit, Thread=thread, editorBounds=rect,
+                singleEditor=candidates.Length==1, hadFocus=focused, Identity=EditorId(window,thread,edit) };
+            if (!rect.IsEmpty && bounds.IntersectsWith(rect))
+            {
+                try { result.PositionBadge(group,bounds); }
+                catch (ElementNotAvailableException) { if (!focused) return null; }
+            }
+            // 工具栏不可见时只允许快捷键作用于明确聚焦的输入框。
+            return result.Space.IsEmpty && !focused ? null : result;
         }
 
         // Chromium 在窗口失焦、重新渲染后可能暂时撤销 TextPattern。
@@ -186,12 +254,11 @@ namespace AstraPrompt
         private bool Reconnect()
         {
             var root=UI.FromHandle(Window);
-            foreach (UI edit in root.FindAll(TreeScope.Descendants,EditFilter))
+            foreach (UI edit in Editors(root))
             {
-                if (edit.Current.IsOffscreen || !edit.Current.ClassName.Split(' ').Contains("ProseMirror")) continue;
                 var group=Parent(edit);
-                var thread=group==null ? null : Parent(group);
-                if (thread==null || Window+"/"+IdentityOf(thread)+"/"+IdentityOf(edit)!=Identity) continue;
+                var thread=group==null ? null : FindThread(group);
+                if (thread==null || EditorId(Window,thread,edit)!=Identity) continue;
                 Editor=edit;
                 Thread=thread;
                 return true;
@@ -350,12 +417,12 @@ namespace AstraPrompt
                 GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus)
                 throw new InvalidOperationException("无法核对原输入框，已停止回填。");
             value.SetValue(replacement);
-            await Task.Delay(100);
+
+            // 长文重新布局时，文本和选区的无障碍信息可能分批更新。仅等待读回，不重复写入全文。
+            await ConfirmReplacement(replacement);
+            if (GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus) return;
 
             // Chromium 的 SetValue 可能只更新显示。复写已核对的末尾字符，触发编辑器的 input 事件。
-            // 若用户已切换窗口、选区不符或文本有变化，不能再输入任何字符。
-            if (GetForegroundWindow()!=Window || !Reconnect() || !Editor.Current.HasKeyboardFocus ||
-                ReadText()!=replacement) return;
             int end=replacement.Length-1;
             if (end>0 && char.IsSurrogatePair(replacement,end-1)) end--;
             var suffix=replacement.Substring(end);
@@ -367,9 +434,19 @@ namespace AstraPrompt
                 var range=text.DocumentRange.FindText(suffix,true,false);
                 if (range==null || range.GetText(-1)!=suffix) return;
                 range.Select();
-                await Task.Delay(60);
-                var selection=text.GetSelection();
-                if (selection.Length!=1 || selection[0].GetText(-1)!=suffix || ReadText()!=replacement) return;
+                var wait=Stopwatch.StartNew();
+                do
+                {
+                    await Task.Delay(60);
+                    if (GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus) return;
+                    var selection=text.GetSelection();
+                    if (selection.Length==1 && selection[0].GetText(-1)==suffix)
+                    {
+                        if (ReadText()!=replacement || SelectedDraft(suffix)!=true) return;
+                        break;
+                    }
+                    if (wait.ElapsedMilliseconds>=1200) return;
+                } while (true);
             }
             catch (InvalidOperationException) { return; }
             catch (NotSupportedException) { return; }
@@ -440,16 +517,18 @@ namespace AstraPrompt
         private async Task ConfirmReplacement(string replacement)
         {
             int matches=0;
+            bool attached=false;
             for (int n=0;n<25;n++)
             {
                 await Task.Delay(100);
                 try
                 {
-                    if (n%4==0 && !Reconnect()) break;
+                    if (!attached || n%4==0) attached=Reconnect();
+                    if (!attached) { matches=0; continue; }
                     matches=ReadText()==replacement ? matches+1 : 0;
                     if (matches==2) return;
                 }
-                catch (ElementNotAvailableException) { matches=0; }
+                catch (ElementNotAvailableException) { matches=0; attached=false; }
             }
             throw new InvalidOperationException("未能确认完整回填，请核对输入框。原文和优化稿仍可复制。");
         }

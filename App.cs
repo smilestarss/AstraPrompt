@@ -36,6 +36,7 @@ namespace AstraPrompt
         private Composer active;
         private Review open;
         private bool checking, busy, hover, hotKey;
+        private string shortcut;
         private string undoId, oldDraft, optimized;
         private bool rightPart { get { return Width > Height * 2 && PointToClient(Cursor.Position).X >= Width - Height * .82; } }
         protected override bool ShowWithoutActivation { get { return true; } }
@@ -191,6 +192,17 @@ namespace AstraPrompt
         {
             MessageBox.Show(text, "Astra 提示词优化", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
+        private void EnableShortcut()
+        {
+            if (hotKey) return;
+            // 仅在已识别出前台 Codex 草稿时注册。主组合被占用时尝试备用组合。
+            if (RegisterHotKey(Handle,1,0x4003,0x50)) shortcut="Ctrl + Alt + P";
+            else if (RegisterHotKey(Handle,1,0x4007,0x50)) shortcut="Ctrl + Alt + Shift + P";
+            else shortcut=null;
+            hotKey=shortcut!=null;
+            tray.Text="Astra 提示词优化"+(hotKey ? "  "+shortcut : "  快捷键不可用");
+            tip.SetToolTip(this,"优化草稿"+(hotKey ? "  "+shortcut : "")+"\n右键选择模式、添加参考或恢复原文");
+        }
         private async Task RefreshPosition()
         {
             if (checking || busy || options.Visible || open!=null) return;
@@ -215,6 +227,13 @@ namespace AstraPrompt
                 if (IsDisposed || busy || open!=null || options.Visible) return;
                 if (next==null || Composer.GetForegroundWindow()!=hwnd) { Conceal(); return; }
                 active=next;
+                if (next.Space.IsEmpty)
+                {
+                    if (Visible) Hide();
+                    hover=false;
+                    EnableShortcut();
+                    return;
+                }
                 if (Bounds != next.Space)
                 {
                     Bounds=next.Space;
@@ -227,12 +246,8 @@ namespace AstraPrompt
                         Region=new Region(path);
                     }
                 }
-                if (!Visible)
-                {
-                    Show();
-                    hotKey=RegisterHotKey(Handle,1,0x4003,0x50);
-                    tip.SetToolTip(this,"优化草稿" + (hotKey ? "  Ctrl + Alt + P" : "") + "\n右键选择模式、添加参考或恢复原文");
-                }
+                if (!Visible) Show();
+                EnableShortcut();
             }
             catch (Exception) { if (!IsDisposed) Conceal(); }
             finally { checking=false; }
@@ -240,6 +255,7 @@ namespace AstraPrompt
         private void Conceal()
         {
             if (hotKey) { UnregisterHotKey(Handle,1); hotKey=false; }
+            if (active!=null) { shortcut=null; tray.Text="Astra 提示词优化"; }
             if (Visible)
             {
                 Hide();
@@ -285,7 +301,8 @@ namespace AstraPrompt
         }
         protected override void WndProc(ref Message msg)
         {
-            if (msg.Msg==0x312 && active!=null && Composer.GetForegroundWindow()==active.Window) BeginReview(true);
+            if (msg.Msg==0x312 && msg.WParam==new IntPtr(1) && active!=null &&
+                Composer.GetForegroundWindow()==active.Window) BeginReview(true);
             base.WndProc(ref msg);
         }
         protected override void OnPaint(PaintEventArgs e)
