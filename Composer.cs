@@ -27,6 +27,7 @@ namespace AstraPrompt
         {
             [FieldOffset(0)] internal uint type;
             [FieldOffset(8)] internal ushort key;
+            [FieldOffset(10)] internal ushort scan;
             [FieldOffset(12)] internal uint flags;
         }
 
@@ -227,21 +228,38 @@ namespace AstraPrompt
             throw new InvalidOperationException("无法核对原输入框，请切回原聊天，点一下输入框后再点「采用」。");
         }
 
-        private void SendShortcut(Keys key)
+        private void SendToEditor(Input[] keys)
         {
             if (GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus)
                 throw new InvalidOperationException("输入框已失去焦点，请重新点击「采用」。");
             if (new[] {16,17,18,91,92}.Any(k => GetAsyncKeyState(k) < 0))
                 throw new InvalidOperationException("请松开修饰键，再试一次。");
+            if (SendInput((uint)keys.Length,keys,Marshal.SizeOf(typeof(Input)))!=keys.Length)
+                throw new InvalidOperationException("Windows 未完整接收输入，请核对草稿。编辑稿仍可复制。");
+        }
+
+        private void SendShortcut(Keys key)
+        {
             const uint keyboard=1, keyUp=2;
-            var keys = new[] {
+            SendToEditor(new[] {
                 new Input { type=keyboard, key=(ushort)Keys.ControlKey },
                 new Input { type=keyboard, key=(ushort)key },
                 new Input { type=keyboard, key=(ushort)key, flags=keyUp },
                 new Input { type=keyboard, key=(ushort)Keys.ControlKey, flags=keyUp }
-            };
-            if (SendInput((uint)keys.Length,keys,Marshal.SizeOf(typeof(Input)))!=keys.Length)
-                throw new InvalidOperationException("Windows 未完整接收按键，请检查输入焦点后重试。");
+            });
+        }
+
+        // 只提交一次 Unicode 输入，不发送 Enter、Tab 等控制键，也不在失败后重复粘贴。
+        private void TypeText(string value)
+        {
+            const uint keyboard=1, keyUp=2, unicode=4;
+            var keys=new Input[value.Length*2];
+            for (int i=0;i<value.Length;i++)
+            {
+                keys[2*i]=new Input {type=keyboard,scan=value[i],flags=unicode};
+                keys[2*i+1]=new Input {type=keyboard,scan=value[i],flags=unicode|keyUp};
+            }
+            SendToEditor(keys);
         }
 
         private bool? SelectedDraft(string original)
@@ -284,9 +302,84 @@ namespace AstraPrompt
             return (selected ?? verifiedCopy) && sequence==GetClipboardSequenceNumber();
         }
 
+        // 仅对可完整恢复的普通文本使用粘贴。图片、文件、不可读标记或占用中的剪贴板均原样保留。
+        private static bool TryBackupText(out DataObject backup)
+        {
+            backup=null;
+            try
+            {
+                var source=Clipboard.GetDataObject();
+                if (source==null) return false;
+                var formats=source.GetFormats(false);
+                if (formats.Length==0 || formats.Any(f=>f!=DataFormats.Text && f!=DataFormats.UnicodeText &&
+                    f!=DataFormats.OemText && f!=DataFormats.Locale)) return false;
+                var saved=new DataObject();
+                foreach (var fmt in formats)
+                {
+                    var value=source.GetData(fmt,false);
+                    if (!(value is string) && !(value is System.IO.MemoryStream)) return false;
+                    saved.SetData(fmt,false,value);
+                }
+                backup=saved;
+                return true;
+            }
+            catch (ExternalException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (NotSupportedException) { return false; }
+        }
+
+        private async Task WriteWithoutClipboard(string original,string replacement)
+        {
+            if (!Reconnect() || GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus ||
+                Draft()!=original || HasEmbeddedContent())
+                throw new InvalidOperationException("输入框或原稿已变化，已停止回填。");
+            var selected=SelectedDraft(original);
+            if (selected==false) throw new InvalidOperationException("选区已变化，已停止回填。");
+            if (selected==true && replacement.Length<=1024 && !replacement.Any(char.IsControl))
+            {
+                TypeText(replacement);
+                return;
+            }
+
+            // 多行原样写入，避免向聊天窗口发送回车。只有在原控件仍可写时才允许整框替换。
+            object pattern;
+            if (!Editor.TryGetCurrentPattern(ValuePattern.Pattern,out pattern))
+                throw new InvalidOperationException("输入框不支持直接写入，剪贴板已保留。请使用「复制」。");
+            var value=(ValuePattern)pattern;
+            if (value.Current.IsReadOnly || Clean(value.Current.Value ?? "")!=original ||
+                GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus)
+                throw new InvalidOperationException("无法核对原输入框，已停止回填。");
+            value.SetValue(replacement);
+            await Task.Delay(100);
+
+            // Chromium 的 SetValue 可能只更新显示。复写已核对的末尾字符，触发编辑器的 input 事件。
+            // 若用户已切换窗口、选区不符或文本有变化，不能再输入任何字符。
+            if (GetForegroundWindow()!=Window || !Reconnect() || !Editor.Current.HasKeyboardFocus ||
+                ReadText()!=replacement) return;
+            int end=replacement.Length-1;
+            if (end>0 && char.IsSurrogatePair(replacement,end-1)) end--;
+            var suffix=replacement.Substring(end);
+            if (suffix.Any(char.IsControl)) return;
+            try
+            {
+                var text=TextProvider;
+                if (text==null) return;
+                var range=text.DocumentRange.FindText(suffix,true,false);
+                if (range==null || range.GetText(-1)!=suffix) return;
+                range.Select();
+                await Task.Delay(60);
+                var selection=text.GetSelection();
+                if (selection.Length!=1 || selection[0].GetText(-1)!=suffix || ReadText()!=replacement) return;
+            }
+            catch (InvalidOperationException) { return; }
+            catch (NotSupportedException) { return; }
+            TypeText(suffix);
+        }
+
         internal async Task Apply(string original, string replacement)
         {
             replacement=Clean(replacement);
+            if (string.IsNullOrWhiteSpace(replacement)) throw new InvalidOperationException("优化稿为空，已停止回填。");
             if (replacement==original) throw new InvalidOperationException("优化稿和原文相同，无需替换。");
             await FocusOriginal(original);
             if (original.Contains("\uFFFC") || HasEmbeddedContent())
@@ -297,16 +390,15 @@ namespace AstraPrompt
                 await Task.Delay(40);
                 if (SelectedDraft(original)!=false) break;
             }
-            uint prior = GetClipboardSequenceNumber();
-            var old = Clipboard.GetDataObject();
-            var backup = new DataObject();
-            string[] formats = old == null ? new string[0] : old.GetFormats(false);
-            foreach (string fmt in formats)
+            bool? selected=SelectedDraft(original);
+            if (selected==false) throw new InvalidOperationException("未选中完整原稿，已取消回填。");
+            uint prior=GetClipboardSequenceNumber();
+            DataObject backup;
+            if (!TryBackupText(out backup))
             {
-                object data = fmt == DataFormats.Bitmap ? Clipboard.GetImage() : old.GetData(fmt, false);
-                if (!(data is string) && !(data is System.IO.MemoryStream) && !(data is string[]) && !(data is Bitmap))
-                    throw new InvalidOperationException("剪贴板格式特殊，已保留其内容。可选择复制优化稿。");
-                backup.SetData(fmt, false, data);
+                await WriteWithoutClipboard(original,replacement);
+                await ConfirmReplacement(replacement);
+                return;
             }
             if (prior != GetClipboardSequenceNumber() || GetForegroundWindow() != Window || !Editor.Current.HasKeyboardFocus || Draft() != original)
                 throw new InvalidOperationException("输入焦点、剪贴板或草稿已变化，请重试。");
@@ -315,7 +407,7 @@ namespace AstraPrompt
             try
             {
                 // 部分编辑器仅提供 ValuePattern。用原窗口的复制结果核对选区，核对失败绝不粘贴。
-                bool? selected=SelectedDraft(original);
+                selected=SelectedDraft(original);
                 if (selected==false) throw new InvalidOperationException("未选中完整原稿，已取消回填。");
                 bool copied=!selected.HasValue;
                 if (copied)
@@ -337,28 +429,29 @@ namespace AstraPrompt
                 if (!CanPaste(original,copied,mine))
                     throw new InvalidOperationException("原稿、选区或剪贴板已变化，已取消回填。");
                 SendShortcut(Keys.V);
-                int matches=0;
-                for (int n = 0; n < 20; ++n)
-                {
-                    await Task.Delay(100);
-                    try
-                    {
-                        if (n%4==0 && !Reconnect()) break;
-                        matches=ReadText()==replacement ? matches+1 : 0;
-                        if (matches==2) return;
-                    }
-                    catch (ElementNotAvailableException) { matches=0; }
-                }
-                throw new InvalidOperationException("未能确认完整回填，请核对输入框。原文和优化稿仍可复制。");
+                await ConfirmReplacement(replacement);
             }
             finally
             {
-                if (modified && mine == GetClipboardSequenceNumber())
-                {
-                    if (formats.Length == 0) Clipboard.Clear();
-                    else Clipboard.SetDataObject(backup, true, 5, 40);
-                }
+                if (modified && mine==GetClipboardSequenceNumber()) Clipboard.SetDataObject(backup,true,5,40);
             }
+        }
+
+        private async Task ConfirmReplacement(string replacement)
+        {
+            int matches=0;
+            for (int n=0;n<25;n++)
+            {
+                await Task.Delay(100);
+                try
+                {
+                    if (n%4==0 && !Reconnect()) break;
+                    matches=ReadText()==replacement ? matches+1 : 0;
+                    if (matches==2) return;
+                }
+                catch (ElementNotAvailableException) { matches=0; }
+            }
+            throw new InvalidOperationException("未能确认完整回填，请核对输入框。原文和优化稿仍可复制。");
         }
     }
 }
