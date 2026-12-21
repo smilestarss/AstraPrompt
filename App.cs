@@ -27,6 +27,8 @@ namespace AstraPrompt
         private readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer { Interval=650 };
         private readonly System.Windows.Forms.Timer idle = new System.Windows.Forms.Timer { Interval=6000 };
         private readonly Stopwatch sinceRelease = new Stopwatch();
+        private readonly Stopwatch sincePrepare = new Stopwatch();
+        private string preparedFor;
         private int ignoredPid, quickChecks;
         private readonly ContextMenuStrip options = new ContextMenuStrip { ShowImageMargin=false, ShowCheckMargin=true };
         private readonly MenuStyle menuStyle=new MenuStyle();
@@ -217,16 +219,26 @@ namespace AstraPrompt
                 ignoredPid=0;
                 var previous=active;
                 bool quick=previous!=null && quickChecks<6;
+                bool mayPrepare=prefs.Preconnect && (!sincePrepare.IsRunning || sincePrepare.Elapsed.TotalSeconds>=60);
+                bool hasInput=false;
                 var next=await Task.Run(()=> {
-                    if (quick && previous.StillInPlace()) return previous;
                     string path=previous!=null ? previous.Desktop : Composer.DesktopPath(pid);
                     if (path==null) ignoredPid=pid;
-                    return Composer.Locate(hwnd,path);
+                    var candidate=quick && previous.StillInPlace() ? previous : Composer.Locate(hwnd,path);
+                    if (mayPrepare && candidate!=null) hasInput=candidate.HasInputForPreconnect();
+                    return candidate;
                 });
                 quickChecks=next!=null && next==previous ? quickChecks+1 : 0;
                 if (IsDisposed || busy || open!=null || options.Visible) return;
                 if (next==null || Composer.GetForegroundWindow()!=hwnd) { Conceal(); return; }
                 active=next;
+                if (mayPrepare && !hasInput) preparedFor=null;
+                if (hasInput && preparedFor!=next.Identity)
+                {
+                    preparedFor=next.Identity;
+                    sincePrepare.Restart();
+                    Engine.Prepare(next.Desktop,prefs);
+                }
                 if (next.Space.IsEmpty)
                 {
                     if (Visible) Hide();
@@ -263,6 +275,7 @@ namespace AstraPrompt
                 if (!sinceRelease.IsRunning || sinceRelease.Elapsed.TotalSeconds>=60) ScheduleRelease();
             }
             active=null;
+            preparedFor=null;
         }
         private void PreferencesDialog()
         {

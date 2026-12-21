@@ -20,6 +20,7 @@ namespace AstraPrompt
         public int Mode = 0;
         public string Custom = "";
         public string Project = "";
+        public bool Preconnect = true;
 
         private static readonly string Folder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AstraPrompt");
@@ -47,6 +48,7 @@ namespace AstraPrompt
                 if (root["Mode"]!=null) int.TryParse(root["Mode"].InnerText,out p.Mode);
                 if (root["Custom"]!=null) p.Custom=root["Custom"].InnerText;
                 if (root["Project"]!=null) p.Project=root["Project"].InnerText;
+                if (root["Preconnect"]!=null) p.Preconnect=XmlConvert.ToBoolean(root["Preconnect"].InnerText);
                 if (p.Mode < 0 || p.Mode >= Engine.Modes.Length) p.Mode = 0;
                 if (!Engine.Efforts.Contains(p.Effort)) p.Effort = "low";
                 return p;
@@ -79,6 +81,7 @@ namespace AstraPrompt
                 writer.WriteElementString("Mode",XmlConvert.ToString(Mode));
                 writer.WriteElementString("Custom",Custom);
                 writer.WriteElementString("Project",Project);
+                writer.WriteElementString("Preconnect",XmlConvert.ToString(Preconnect));
                 writer.WriteEndElement();
             }
             if (File.Exists(FileName)) File.Replace(temp, FileName, null);
@@ -229,15 +232,14 @@ namespace AstraPrompt
             internal RewriteProgress(string stage, string preview=null) { Stage=stage; Preview=preview; }
         }
 
-        internal static async Task<string> Rewrite(string cli, Preferences prefs, string input, CancellationToken cancel,
-            IProgress<RewriteProgress> progress)
+        private static ProcessStartInfo CreateStart(string cli,Preferences prefs,out DateTime rulesTime,out string common)
         {
             if (!System.Text.RegularExpressions.Regex.IsMatch(prefs.Model, @"\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}\z"))
                 throw new ArgumentException("请检查模型标识。");
             if (!Efforts.Contains(prefs.Effort)) throw new ArgumentException("请检查推理强度。");
-            if (input.Length > 100000) throw new ArgumentException("草稿和参考材料合计过长，请缩短后重试。");
             var rules=Path.Combine(Path.GetDirectoryName(typeof(Engine).Assembly.Location),"editor.md");
             if (!File.Exists(rules)) throw new FileNotFoundException("请将 editor.md 和 AstraPrompt.exe 放在同一目录。");
+            rulesTime=File.GetLastWriteTimeUtc(rules);
             if (!File.Exists(Path.Combine(EditorHome,"auth.json")))
                 throw new InvalidOperationException("优化器的独立目录未连接本机 Codex 登录，请检查登录状态。");
             var utf8 = new UTF8Encoding(false);
@@ -257,17 +259,44 @@ namespace AstraPrompt
             ModelNames(prefs.Model);
             if (models.Contains(prefs.Model) && File.Exists(CatalogPath) && File.GetLastWriteTimeUtc(CatalogPath)==catalogTime)
                 start.Arguments += " -c \"model_catalog_json=" + CatalogPath.Replace('\\','/') + "\"";
-            string common=start.Arguments, model=prefs.Model, effort=prefs.Effort;
+            common=start.Arguments;
+            start.Arguments="app-server --stdio -c sandbox_mode=read-only -c analytics.enabled=false -c model="+prefs.Model+common;
+            return start;
+        }
+
+        // 预连接只使用桌面端自带的 CLI，不传递草稿、个人改写规则或参考材料。
+        internal static void Prepare(string desktop,Preferences prefs)
+        {
+            if (!prefs.Preconnect || File.Exists(Path.Combine(EditorHome,"config.toml"))) return;
+            try
+            {
+                string cli=Path.Combine(Path.GetDirectoryName(desktop),"resources","codex.exe");
+                if (!File.Exists(cli)) return;
+                string common;
+                DateTime rulesTime;
+                var start=CreateStart(cli,prefs,out rulesTime,out common);
+                OptimizerServer.Prepare(start,rulesTime,prefs.Model,prefs.Effort);
+            }
+            catch (Exception) { /* 点击优化时再执行完整检查并显示错误。 */ }
+        }
+
+        internal static async Task<string> Rewrite(string cli, Preferences prefs, string input, CancellationToken cancel,
+            IProgress<RewriteProgress> progress)
+        {
+            if (input.Length > 100000) throw new ArgumentException("草稿和参考材料合计过长，请缩短后重试。");
+            string common, model=prefs.Model, effort=prefs.Effort;
+            DateTime rulesTime;
+            var start=CreateStart(cli,prefs,out rulesTime,out common);
             // app-server 没有 exec 的 --ignore-user-config。独立目录有自定义配置时维持原有隔离。
             if (!File.Exists(Path.Combine(EditorHome,"config.toml")))
             {
-                start.Arguments="app-server --stdio -c sandbox_mode=read-only -c analytics.enabled=false -c model="+model+common;
-                string answer=await OptimizerServer.TryRewrite(start,File.GetLastWriteTimeUtc(rules),model,effort,input,cancel,progress);
+                string answer=await OptimizerServer.TryRewrite(start,rulesTime,model,effort,input,cancel,progress);
                 if (answer!=null) return answer;
                 progress.Report(new RewriteProgress("正在切换到单次调用"));
             }
             start.Arguments="exec --json --ignore-user-config --ephemeral --skip-git-repo-check --color never --sandbox read-only"
                 + common + " -m " + model + " -";
+            var utf8=start.StandardOutputEncoding;
             cancel.ThrowIfCancellationRequested();
             using (var process = Process.Start(start))
             using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancel))

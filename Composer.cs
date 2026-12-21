@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Automation;
+using System.Windows.Automation.Text;
 using System.Windows.Forms;
 using System.Text;
 using UI = System.Windows.Automation.AutomationElement;
@@ -203,6 +204,25 @@ namespace AstraPrompt
                 object pattern;
                 return Editor.TryGetCurrentPattern(TextPattern.Pattern,out pattern) ? pattern as TextPattern : null;
             }
+        }
+        // 仅移动无障碍范围的副本，判断是否已开始输入。既不读取文字也不移动光标。
+        internal bool HasInputForPreconnect()
+        {
+            if (!hadFocus) return false;
+            try
+            {
+                var text=TextProvider;
+                if (text==null) return false;
+                var document=text.DocumentRange;
+                var probe=document.Clone();
+                // Chromium 空段落可能只有一个换行，移动范围还可能越过编辑器边界。
+                // 必须与原范围的末端比较，不能只看移动了多少个字符。
+                return probe.MoveEndpointByUnit(TextPatternRangeEndpoint.Start,TextUnit.Character,1)==1 &&
+                    probe.CompareEndpoints(TextPatternRangeEndpoint.Start,document,TextPatternRangeEndpoint.End)<0;
+            }
+            catch (ElementNotAvailableException) { return false; }
+            catch (InvalidOperationException) { return false; }
+            catch (NotSupportedException) { return false; }
         }
         internal static string Clean(string s) { return s.Replace("\r\n","\n").Replace('\r','\n').TrimEnd('\n'); }
         private string ReadText()

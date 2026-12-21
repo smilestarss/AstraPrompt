@@ -14,6 +14,7 @@ namespace AstraPrompt
         private const int IdleMilliseconds=60000;
         private static readonly object Sync=new object();
         private static OptimizerServer idle, active;
+        private static Task preparing;
         private static bool closing;
         private readonly Process process;
         private readonly StreamWriter writer;
@@ -23,6 +24,7 @@ namespace AstraPrompt
         private Timer expiry;
         private int serial;
         private string lastThread;
+        private string emptyThread;
         private bool submitted;
 
         private OptimizerServer(ProcessStartInfo start,DateTime rules)
@@ -94,10 +96,47 @@ namespace AstraPrompt
             Dispose();
         }
 
+        // thread/start 会让 CLI 提前建立连接。此路径没有文本输入，也不会发送 turn/start。
+        internal static void Prepare(ProcessStartInfo start,DateTime rules,string model,string effort)
+        {
+            lock (Sync)
+            {
+                if (closing || active!=null || idle!=null || (preparing!=null && !preparing.IsCompleted)) return;
+                preparing=Task.Run(delegate {
+                    OptimizerServer server=null;
+                    bool ready=false;
+                    try
+                    {
+                        lock (Sync)
+                        {
+                            if (closing || active!=null || idle!=null) return;
+                            active=server=new OptimizerServer(start,rules);
+                        }
+                        using (var deadline=new CancellationTokenSource(3000))
+                        using (deadline.Token.Register(server.Abort))
+                        {
+                            server.emptyThread=server.Begin(model,effort,null);
+                            ready=!deadline.IsCancellationRequested;
+                        }
+                    }
+                    catch (Exception) { /* 预连接失败时由正常优化流程重新启动。 */ }
+                    finally { if (server!=null) server.Release(ready); }
+                });
+            }
+        }
+
         internal static Task<string> TryRewrite(ProcessStartInfo start,DateTime rules,string model,string effort,
             string input,CancellationToken cancel,IProgress<Engine.RewriteProgress> progress)
         {
             return Task.Run(delegate {
+                cancel.ThrowIfCancellationRequested();
+                Task pending;
+                lock (Sync) pending=preparing;
+                if (pending!=null && !pending.IsCompleted)
+                {
+                    progress.Report(new Engine.RewriteProgress("正在接入预连接"));
+                    pending.Wait(cancel);
+                }
                 cancel.ThrowIfCancellationRequested();
                 OptimizerServer server;
                 lock (Sync)
@@ -129,7 +168,10 @@ namespace AstraPrompt
                         deadline.CancelAfter(15000);
                         try
                         {
-                            string thread=server.Begin(model,effort,progress);
+                            string thread=server.emptyThread;
+                            server.emptyThread=null;
+                            if (thread==null) thread=server.Begin(model,effort,progress);
+                            else progress.Report(new Engine.RewriteProgress("已接入预建的空会话"));
                             deadline.Token.ThrowIfCancellationRequested();
                             deadline.CancelAfter(TimeSpan.FromMinutes(3));
                             string answer=server.Generate(thread,model,effort,input,progress);
@@ -210,8 +252,8 @@ namespace AstraPrompt
         {
             if (serial==0)
             {
-                progress.Report(new Engine.RewriteProgress("正在启动优化服务"));
-                Call("initialize",new { clientInfo=new { name="astraprompt",version="0.1.5" } });
+                if (progress!=null) progress.Report(new Engine.RewriteProgress("正在启动优化服务"));
+                Call("initialize",new { clientInfo=new { name="astraprompt",version="0.1.6" } });
                 writer.WriteLine("{\"method\":\"initialized\",\"params\":{}}");
             }
             else progress.Report(new Engine.RewriteProgress("复用优化服务，正在新建临时会话"));

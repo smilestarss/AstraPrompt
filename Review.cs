@@ -350,7 +350,7 @@ namespace AstraPrompt
         internal static bool EditPreferences(Preferences p)
         {
             using (var f=new Form { Text="Astra  ·  偏好设置", Font=new Font("Microsoft YaHei UI",9.5f), BackColor=Paper,
-                ForeColor=Ink, ClientSize=new Size(570,419), StartPosition=FormStartPosition.CenterScreen, MaximizeBox=false,
+                ForeColor=Ink, ClientSize=new Size(570,451), StartPosition=FormStartPosition.CenterScreen, MaximizeBox=false,
                 AutoScaleMode=AutoScaleMode.Dpi, FormBorderStyle=FormBorderStyle.FixedDialog })
             {
                 f.AutoScaleDimensions=new SizeF(96,96);
@@ -365,6 +365,8 @@ namespace AstraPrompt
                         if (d.ShowDialog()==DialogResult.OK) folder.Text=d.SelectedPath;
                 };
                 var extra=new TextBox { Multiline=true, Text=p.Custom, ScrollBars=ScrollBars.Vertical, Width=515, Height=116, MaxLength=4000 };
+                var preconnect=new CheckBox { Text="输入时提前连接  ·  点击优化后才提交草稿", AutoSize=true,
+                    Checked=p.Preconnect, Margin=new Padding(4,6,4,6) };
                 var save=ActionButton("保存偏好",106,true);
                 var cancel=ActionButton("取消",90);
                 cancel.DialogResult=DialogResult.Cancel;
@@ -373,7 +375,7 @@ namespace AstraPrompt
                 body.Controls.AddRange(line1);
                 body.SetFlowBreak(strength,true);
                 foreach (Control c in new Control[] { Caption("项目目录  ·  在预览中点「读取项目规则」时读取"),folder,browse,
-                    Caption("个人改写规则  ·  应用于所有模式"),extra,Caption("快捷键  Ctrl + Alt + P     ·     仅在 Codex 窗口内生效"),save,cancel })
+                    Caption("个人改写规则  ·  应用于所有模式"),extra,preconnect,Caption("快捷键  Ctrl + Alt + P     ·     仅在 Codex 窗口内生效"),save,cancel })
                 {
                     body.Controls.Add(c);
                     body.SetFlowBreak(c,c!=folder && c!=save);
@@ -382,12 +384,13 @@ namespace AstraPrompt
                 f.CancelButton=cancel;
                 save.Click += delegate {
                     var candidate=new Preferences { Model=model.Text.Trim(), Effort=Engine.Efforts[strength.SelectedIndex],
-                        Project=folder.Text.Trim(), Custom=extra.Text, Mode=p.Mode };
+                        Project=folder.Text.Trim(), Custom=extra.Text, Mode=p.Mode, Preconnect=preconnect.Checked };
                     if (!System.Text.RegularExpressions.Regex.IsMatch(candidate.Model,@"\A[a-zA-Z0-9][a-zA-Z0-9._-]{0,80}\z"))
                     { MessageBox.Show("请输入有效模型标识，例如 gpt-6.3-astra。"); return; }
                     try { candidate.Save(); }
                     catch (Exception ex) { MessageBox.Show(ex.Message); return; }
                     p.Model=candidate.Model; p.Effort=candidate.Effort; p.Project=candidate.Project; p.Custom=candidate.Custom;
+                    p.Preconnect=candidate.Preconnect;
                     f.DialogResult=DialogResult.OK;
                 };
                 return f.ShowDialog()==DialogResult.OK;
