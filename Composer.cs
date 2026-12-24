@@ -36,6 +36,7 @@ namespace AstraPrompt
         internal string Desktop;
         internal UI Editor, Thread;
         private UI anchorButton;
+        private string toolbarGroupId, threadContainerId;
         private System.Windows.Rect editorBounds, anchorBounds;
         private bool singleEditor, hadFocus;
         internal Rectangle Space;
@@ -140,6 +141,7 @@ namespace AstraPrompt
                 if (anchor!=null)
                 {
                     anchorButton=anchor;
+                    toolbarGroupId=IdentityOf(group);
                     anchorBounds=anchor.Current.BoundingRectangle;
                     Space=FreeSpace(buttons,viewport,bounds,anchorBounds);
                     return;
@@ -186,6 +188,7 @@ namespace AstraPrompt
             var thread=FindThread(group);
             if (thread==null) return null;
             var result=new Composer { Window=window, Desktop=path, Editor=edit, Thread=thread, editorBounds=rect,
+                threadContainerId=thread.Current.ClassName.Contains("thread-scroll-container") ? IdentityOf(thread) : null,
                 singleEditor=candidates.Length==1, hadFocus=focused, Identity=EditorId(window,thread,edit) };
             if (!rect.IsEmpty && bounds.IntersectsWith(rect))
             {
@@ -270,27 +273,58 @@ namespace AstraPrompt
             return notes.ToString(Math.Max(0, notes.Length - 1800), Math.Min(1800, notes.Length));
         }
 
-        // 使用打开预览时的窗口、会话容器和编辑器标识，不能按当前焦点改投其他输入框。
-        private bool Reconnect()
+        // 仅供写后核对。无独立会话标记时，要求原输入框与工具栏共用的容器仍在。
+        private bool SameContainer(UI group, UI thread)
         {
-            var root=UI.FromHandle(Window);
-            foreach (UI edit in Editors(root))
+            bool named=thread.Current.ClassName.Contains("thread-scroll-container");
+            if (threadContainerId!=null || named)
+                return named && IdentityOf(thread)==threadContainerId;
+            if (toolbarGroupId==null) return false;
+            for (int depth=0;group!=null && depth<9;depth++,group=Parent(group))
             {
-                var group=Parent(edit);
-                var thread=group==null ? null : FindThread(group);
-                if (thread==null || EditorId(Window,thread,edit)!=Identity) continue;
-                Editor=edit;
-                Thread=thread;
-                return true;
+                if (group.Current.ControlType==CT.Document || group.Current.ControlType==CT.Window) break;
+                if (IdentityOf(group)==toolbarGroupId) return true;
             }
             return false;
         }
 
-        private async Task<bool> FocusOriginal(string original, string replacement)
+        private Composer FindOriginal(bool readOnly)
+        {
+            var candidates=Editors(UI.FromHandle(Window));
+            foreach (UI edit in candidates)
+            {
+                var group=Parent(edit);
+                var thread=group==null ? null : FindThread(group);
+                if (thread==null) continue;
+                string id=EditorId(Window,thread,edit);
+                // 重绘后可能失焦或隐藏工具栏。只允许在原窗口、原容器内只读核对唯一编辑器。
+                if (id!=Identity && !(readOnly && singleEditor && candidates.Length==1 &&
+                    GetForegroundWindow()==Window && SameContainer(group,thread))) continue;
+                return new Composer { Editor=edit, Thread=thread, Identity=id };
+            }
+            return null;
+        }
+
+        // 任何写入前都必须匹配打开预览时的完整标识。
+        private bool Reconnect()
+        {
+            var source=FindOriginal(false);
+            if (source==null) return false;
+            Editor=source.Editor;
+            Thread=source.Thread;
+            return true;
+        }
+
+        private async Task ActivateOriginal()
         {
             SetForegroundWindow(Window);
             for (int n=0;n<12 && GetForegroundWindow()!=Window;n++) await Task.Delay(50);
             if (GetForegroundWindow()!=Window) throw new InvalidOperationException("无法激活原窗口，请返回原聊天后重试。");
+        }
+
+        private async Task<bool> FocusOriginal(string original, string replacement)
+        {
+            await ActivateOriginal();
             for (int n=0;n<10;n++)
             {
                 if (GetForegroundWindow()!=Window) break;
@@ -552,27 +586,27 @@ namespace AstraPrompt
             return true;
         }
 
+        internal sealed class ReadbackUnavailableException : InvalidOperationException
+        {
+            internal ReadbackUnavailableException() : base("暂时无法核对回填结果，请检查原输入框。") { }
+        }
+
+        internal async Task<string> Recheck(string replacement)
+        {
+            await ActivateOriginal();
+            return await ConfirmReplacement(replacement);
+        }
+
         private async Task<string> ConfirmReplacement(string replacement)
         {
             string previous=null, previousId=null, actual=null;
-            string threadPrefix=Identity.Substring(0,Identity.LastIndexOf('/')+1);
-            bool attached=false;
-            for (int n=0;n<40;n++)
+            var wait=Stopwatch.StartNew();
+            do
             {
                 await Task.Delay(100);
                 try
                 {
-                    if (!attached || n%4==0) attached=Reconnect();
-                    // 整框刷新会改变控件标识。只读检查同一会话中唯一聚焦的编辑器，不向新控件补写。
-                    Composer source=attached ? this : null;
-                    if (!attached && singleEditor && GetForegroundWindow()==Window)
-                    {
-                        var fresh=Locate(Window,Desktop);
-                        if (fresh!=null && fresh.singleEditor && fresh.hadFocus &&
-                            fresh.Identity.StartsWith(threadPrefix,StringComparison.Ordinal) &&
-                            fresh.Thread.Current.ClassName.Contains("thread-scroll-container"))
-                            source=fresh;
-                    }
+                    var source=FindOriginal(true);
                     actual=source==null ? null : source.ReadText();
                     if (actual!=null && actual==previous && source.Identity==previousId && MatchesReplacement(actual,replacement))
                     {
@@ -584,10 +618,9 @@ namespace AstraPrompt
                     previousId=source==null ? null : source.Identity;
                     previous=actual;
                 }
-                catch (ElementNotAvailableException) { actual=previous=null; attached=false; }
-            }
-            if (actual==null)
-                throw new InvalidOperationException("暂时读不到原输入框。请先核对，已完整填入可直接关闭窗口。");
+                catch (ElementNotAvailableException) { actual=previous=null; }
+            } while (wait.ElapsedMilliseconds<4000);
+            if (actual==null || MatchesReplacement(actual,replacement)) throw new ReadbackUnavailableException();
             throw new InvalidOperationException("读回内容与优化稿有差异。请先核对输入框，程序不会重复粘贴。");
         }
     }

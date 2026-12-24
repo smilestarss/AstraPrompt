@@ -26,18 +26,51 @@ namespace AstraPrompt
         private string lastThread;
         private string emptyThread;
         private bool submitted;
+        private readonly object noticeLock=new object();
+        private IProgress<Engine.RewriteProgress> connectionProgress;
+        private bool connectionProblem;
 
         private OptimizerServer(ProcessStartInfo start,DateTime rules)
         {
             arguments=start.Arguments;
             rulesTime=rules;
+            // 只接收本进程的连接事件，不写入用户配置，不记录原始诊断内容。
+            start.EnvironmentVariables["RUST_LOG"]="error,codex_core::session::startup_prewarm=info,codex_core::responses_retry=warn,codex_core::client=warn";
             process=Process.Start(start);
             try
             {
+                process.ErrorDataReceived+=OnDiagnostic;
                 process.BeginErrorReadLine();
                 writer=new StreamWriter(process.StandardInput.BaseStream,new UTF8Encoding(false)) { AutoFlush=true, NewLine="\n" };
             }
             catch { Abort(); process.Dispose(); throw; }
+        }
+
+        private void OnDiagnostic(object sender,DataReceivedEventArgs e)
+        {
+            string line=e.Data;
+            if (string.IsNullOrEmpty(line)) return;
+            string notice=null;
+            if (line.Contains("codex_core::session::startup_prewarm") &&
+                (line.Contains("startup websocket prewarm timed out") || Routing(line)))
+                notice="预连接超时，正在重连。请检查网络或代理节点";
+            else if (line.Contains("codex_core::responses_retry") && line.Contains("retrying response stream") &&
+                line.Contains("\"error_kind\":\"io\""))
+                notice="网络连接异常，正在重试。请检查代理节点";
+            else if (line.Contains("codex_core::client") && line.Contains("falling back to HTTP"))
+                notice="连接重试未成功，正在改用 HTTP";
+            if (notice==null) return;
+            lock (noticeLock)
+            {
+                if (connectionProgress==null) return;
+                connectionProblem=true;
+                connectionProgress.Report(new Engine.RewriteProgress(notice));
+            }
+        }
+
+        private void EndConnectionWait()
+        {
+            lock (noticeLock) connectionProgress=null;
         }
 
         private void Abort()
@@ -149,7 +182,8 @@ namespace AstraPrompt
                     {
                         server.expiry.Dispose();
                         if (server.process.HasExited || server.arguments!=start.Arguments || server.rulesTime!=rules ||
-                            server.process.StartInfo.FileName!=start.FileName)
+                            !string.Equals(Path.GetFullPath(server.process.StartInfo.FileName),
+                                Path.GetFullPath(start.FileName),StringComparison.OrdinalIgnoreCase))
                         {
                             server.Dispose();
                             server=null;
@@ -195,7 +229,7 @@ namespace AstraPrompt
                         }
                     }
                 }
-                finally { server.Release(keep); }
+                finally { server.EndConnectionWait(); server.Release(keep); }
             },cancel);
         }
 
@@ -253,7 +287,7 @@ namespace AstraPrompt
             if (serial==0)
             {
                 if (progress!=null) progress.Report(new Engine.RewriteProgress("正在启动优化服务"));
-                Call("initialize",new { clientInfo=new { name="astraprompt",version="0.1.6" } });
+                Call("initialize",new { clientInfo=new { name="astraprompt",version="0.1.7" } });
                 writer.WriteLine("{\"method\":\"initialized\",\"params\":{}}");
             }
             else progress.Report(new Engine.RewriteProgress("复用优化服务，正在新建临时会话"));
@@ -270,6 +304,11 @@ namespace AstraPrompt
         private string Generate(string threadId,string model,string effort,string input,IProgress<Engine.RewriteProgress> progress)
         {
             progress.Report(new Engine.RewriteProgress("正在连接工作区，等待模型响应"));
+            lock (noticeLock)
+            {
+                connectionProblem=false;
+                connectionProgress=progress;
+            }
             submitted=true;
             var ack=Call("turn/start",new { threadId,model,effort,input=new[] { new { type="text",text=input,text_elements=new object[0] } } });
             string turn=ack.Object("turn").Text("id");
@@ -289,8 +328,17 @@ namespace AstraPrompt
                 if (method=="error")
                 {
                     if (!Equals(p["willRetry"],true)) throw Failed(p);
-                    string reason=Routing(p.Object("error").Text("message")) ? "工作区路由暂不可用" : "连接中断";
-                    progress.Report(new Engine.RewriteProgress(reason+"，正在重连（"+(++retries)+"）"));
+                    string message=p.Object("error").Text("message");
+                    var count=System.Text.RegularExpressions.Regex.Match(message ?? "",@"Reconnecting\.*\s+(\d+/\d+)");
+                    retries++;
+                    string attempt=count.Success ? count.Groups[1].Value : retries.ToString();
+                    string reason=Routing(message) ? "工作区路由暂不可用" : "连接中断";
+                    lock (noticeLock)
+                    {
+                        connectionProgress=progress;
+                        progress.Report(new Engine.RewriteProgress(reason+"，正在重连（"+attempt+"）"
+                            +(connectionProblem ? "。请检查网络或代理节点" : "")));
+                    }
                     generating=false;
                     previewId=answer=null;
                 }
@@ -304,6 +352,7 @@ namespace AstraPrompt
                 }
                 if (method=="item/agentMessage/delta")
                 {
+                    if (!generating) EndConnectionWait();
                     string partial=null;
                     if (previewId!=null && p.Text("itemId")==previewId)
                     {

@@ -65,6 +65,7 @@ namespace AstraPrompt
         private readonly FlowLayoutPanel bar = new FlowLayoutPanel { Dock=DockStyle.Fill, WrapContents=false };
         private CancellationTokenSource pending;
         private bool applying;
+        private string awaitingReadback;
         internal Action<string, string> Applied;
 
         internal Review(Composer owner, Preferences options, string draft, bool start)
@@ -244,10 +245,12 @@ namespace AstraPrompt
         private void RefreshActions()
         {
             bool idle = pending == null && !applying;
-            bool unchanged=Composer.Clean(after.Text)==original;
+            string result=Composer.Clean(after.Text);
+            bool unchanged=result==original;
             copy.Enabled=idle && !string.IsNullOrWhiteSpace(after.Text);
             apply.Enabled=copy.Enabled && !unchanged;
-            apply.Text=applying ? "正在替换…" : unchanged ? "与原文相同" : "采用";
+            if (result==awaitingReadback) apply.Text=applying ? "正在核对…" : "重新核对";
+            else apply.Text=applying ? "正在替换…" : unchanged ? "与原文相同" : "采用";
             mode.Enabled=settings.Enabled=idle;
             model.Enabled=strength.Enabled=!applying;
             run.Enabled=!applying;
@@ -330,13 +333,20 @@ namespace AstraPrompt
             applying=true;
             RefreshActions();
             string result=Composer.Clean(after.Text);
-            Say("正在核对原输入框并回填编辑后的内容…");
+            bool recheck=result==awaitingReadback;
+            Say(recheck ? "正在重新核对原输入框，不会再次写入…" : "正在核对原输入框并回填编辑后的内容…");
             try
             {
-                var written=await target.Apply(original,result);
+                var written=recheck ? await target.Recheck(result) : await target.Apply(original,result);
                 if (Applied != null) Applied(original,written);
                 applying=false;
                 Close();
+            }
+            catch (Composer.ReadbackUnavailableException)
+            {
+                awaitingReadback=result;
+                Activate();
+                Say("暂时读不到原输入框。点「重新核对」只检查内容，不会重复粘贴。");
             }
             catch (System.Windows.Automation.ElementNotAvailableException)
             {
