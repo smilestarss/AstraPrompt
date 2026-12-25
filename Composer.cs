@@ -451,12 +451,49 @@ namespace AstraPrompt
             catch (NotSupportedException) { return false; }
         }
 
-        private async Task WriteWithoutClipboard(string original,string replacement)
+        private async Task<bool?> WaitForSelection(string original)
+        {
+            for (int n=0;n<8;n++)
+            {
+                await Task.Delay(40);
+                var selected=SelectedDraft(original);
+                if (selected!=false) return selected;
+            }
+            return false;
+        }
+
+        // 链接标签可能截获 Ctrl+A。只在原输入框的全文仍一致时，尝试直接选中整个文档。
+        private async Task<bool?> SelectDraft(string original)
+        {
+            SendShortcut(Keys.A);
+            var selected=await WaitForSelection(original);
+            if (selected!=false) return selected;
+            RequireOriginal(original);
+            try
+            {
+                var text=TextProvider;
+                if (text==null || text.SupportedTextSelection==SupportedTextSelection.None) return false;
+                var document=text.DocumentRange;
+                if (Clean(document.GetText(-1))!=original) return false;
+                document.Select();
+            }
+            catch (InvalidOperationException) { return false; }
+            catch (NotSupportedException) { return false; }
+            catch (COMException) { return false; }
+            return (await WaitForSelection(original))==true;
+        }
+
+        private void RequireOriginal(string original)
         {
             if (!Reconnect() || GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus ||
                 Draft()!=original || HasEmbeddedContent())
                 throw new InvalidOperationException("输入框或原稿已变化，已停止回填。");
-            var selected=SelectedDraft(original);
+        }
+
+        private async Task WriteWithoutClipboard(string original,string replacement,bool wholeOnly)
+        {
+            RequireOriginal(original);
+            bool? selected=wholeOnly ? null : SelectedDraft(original);
             if (selected==false) throw new InvalidOperationException("选区已变化，已停止回填。");
             // 逐字输入反引号等会触发富文本编辑器的 Markdown 自动格式化。
             object pattern;
@@ -468,9 +505,10 @@ namespace AstraPrompt
                 return;
             }
 
-            // 多行原样写入，避免向聊天窗口发送回车。只有在原控件仍可写时才允许整框替换。
+            // 选区不完整时禁止键入或粘贴。仅允许独立读回完整原稿的可写控件整框替换。
             if (!canSet)
-                throw new InvalidOperationException("输入框不支持直接写入，剪贴板已保留。请使用「复制」。");
+                throw new InvalidOperationException(wholeOnly ? "无法全选，输入框也不支持整框替换。请使用「复制」。" :
+                    "输入框不支持直接写入，剪贴板已保留。请使用「复制」。");
             var value=(ValuePattern)pattern;
             if (value.Current.IsReadOnly || Clean(value.Current.Value ?? "")!=original ||
                 GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus)
@@ -524,19 +562,12 @@ namespace AstraPrompt
             if (original.Contains("\uFFFC") || HasEmbeddedContent())
                 throw new InvalidOperationException("草稿含嵌入对象，请复制优化稿并手动保留引用。");
             if (!needsWrite) return await ConfirmReplacement(replacement);
-            SendShortcut(Keys.A);
-            for (int n=0;n<8;n++)
-            {
-                await Task.Delay(40);
-                if (SelectedDraft(original)!=false) break;
-            }
-            bool? selected=SelectedDraft(original);
-            if (selected==false) throw new InvalidOperationException("未选中完整原稿，已取消回填。");
+            bool? selected=await SelectDraft(original);
             uint prior=GetClipboardSequenceNumber();
             DataObject backup;
-            if (!TryBackupText(out backup))
+            if (selected==false || !TryBackupText(out backup))
             {
-                await WriteWithoutClipboard(original,replacement);
+                await WriteWithoutClipboard(original,replacement,selected==false);
                 return await ConfirmReplacement(replacement);
             }
             if (prior != GetClipboardSequenceNumber() || GetForegroundWindow() != Window || !Editor.Current.HasKeyboardFocus || Draft() != original)
