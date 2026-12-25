@@ -490,7 +490,7 @@ namespace AstraPrompt
                 throw new InvalidOperationException("输入框或原稿已变化，已停止回填。");
         }
 
-        private async Task WriteWithoutClipboard(string original,string replacement,bool wholeOnly)
+        private async Task<string> WriteWithoutClipboard(string original,string replacement,bool wholeOnly)
         {
             RequireOriginal(original);
             bool? selected=wholeOnly ? null : SelectedDraft(original);
@@ -502,12 +502,16 @@ namespace AstraPrompt
             if (selected==true && replacement.Length<=1024 && !replacement.Any(char.IsControl) && !(markup && canSet))
             {
                 TypeText(replacement);
-                return;
+                var written=await ConfirmReplacement(replacement,original,canSet);
+                if (written!=null) return written;
+                // 键入未生效。不要复用等待前取得的控件或选区。
+                RequireOriginal(original);
+                canSet=Editor.TryGetCurrentPattern(ValuePattern.Pattern,out pattern);
             }
 
             // 选区不完整时禁止键入或粘贴。仅允许独立读回完整原稿的可写控件整框替换。
             if (!canSet)
-                throw new InvalidOperationException(wholeOnly ? "无法全选，输入框也不支持整框替换。请使用「复制」。" :
+                throw new InvalidOperationException(wholeOnly ? "输入框不支持整框替换。请点「复制」后手动粘贴。" :
                     "输入框不支持直接写入，剪贴板已保留。请使用「复制」。");
             var value=(ValuePattern)pattern;
             if (value.Current.IsReadOnly || Clean(value.Current.Value ?? "")!=original ||
@@ -517,9 +521,14 @@ namespace AstraPrompt
 
             // 长文重新布局时，文本和选区的无障碍信息可能分批更新。仅等待读回，不重复写入全文。
             string initialId=Identity;
-            string observed=await ConfirmReplacement(replacement);
-            if (initialId!=Identity || GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus) return;
+            string observed=await ConfirmReplacement(replacement,original);
+            if (initialId==Identity && GetForegroundWindow()==Window && Editor.Current.HasKeyboardFocus)
+                await CommitEditorChange(replacement,observed,markup);
+            return await ConfirmReplacement(replacement,original);
+        }
 
+        private async Task CommitEditorChange(string replacement,string observed,bool markup)
+        {
             // Chromium 的 SetValue 可能只更新显示。复写一个已核对的字符，避开闭合标记。
             int end=replacement.Length-1;
             if (markup)
@@ -566,10 +575,7 @@ namespace AstraPrompt
             uint prior=GetClipboardSequenceNumber();
             DataObject backup;
             if (selected==false || !TryBackupText(out backup))
-            {
-                await WriteWithoutClipboard(original,replacement,selected==false);
-                return await ConfirmReplacement(replacement);
-            }
+                return await WriteWithoutClipboard(original,replacement,selected==false);
             if (prior != GetClipboardSequenceNumber() || GetForegroundWindow() != Window || !Editor.Current.HasKeyboardFocus || Draft() != original)
                 throw new InvalidOperationException("输入焦点、剪贴板或草稿已变化，请重试。");
             uint mine=prior;
@@ -599,12 +605,17 @@ namespace AstraPrompt
                 if (!CanPaste(original,copied,mine))
                     throw new InvalidOperationException("原稿、选区或剪贴板已变化，已取消回填。");
                 SendShortcut(Keys.V);
-                return await ConfirmReplacement(replacement);
+                var written=await ConfirmReplacement(replacement,original,true);
+                if (written!=null) return written;
+                if (mine!=GetClipboardSequenceNumber())
+                    throw new InvalidOperationException("粘贴未生效，剪贴板已变化。请核对原稿后重试。");
             }
             finally
             {
                 if (modified && mine==GetClipboardSequenceNumber()) Clipboard.SetDataObject(backup,true,5,40);
             }
+            // 先恢复剪贴板，再尝试整框替换。绝不重复发送 Ctrl+V。
+            return await WriteWithoutClipboard(original,replacement,true);
         }
 
         private static bool MatchesReplacement(string actual,string expected)
@@ -628,9 +639,12 @@ namespace AstraPrompt
             return await ConfirmReplacement(replacement);
         }
 
-        private async Task<string> ConfirmReplacement(string replacement)
+        // 仅首次键入或粘贴可以返回 null，表示整个观察期原稿未变，可改用整框替换一次。
+        private async Task<string> ConfirmReplacement(string replacement,string original=null,bool allowWhole=false)
         {
             string previous=null, previousId=null, actual=null;
+            bool unchanged=allowWhole && original!=null;
+            int reads=0;
             var wait=Stopwatch.StartNew();
             do
             {
@@ -639,6 +653,12 @@ namespace AstraPrompt
                 {
                     var source=FindOriginal(true);
                     actual=source==null ? null : source.ReadText();
+                    if (unchanged)
+                    {
+                        unchanged=source!=null && actual==original && source.Identity==Identity &&
+                            GetForegroundWindow()==Window && source.Editor.Current.HasKeyboardFocus;
+                        if (unchanged) reads++;
+                    }
                     if (actual!=null && actual==previous && source.Identity==previousId && MatchesReplacement(actual,replacement))
                     {
                         Editor=source.Editor;
@@ -649,9 +669,12 @@ namespace AstraPrompt
                     previousId=source==null ? null : source.Identity;
                     previous=actual;
                 }
-                catch (ElementNotAvailableException) { actual=previous=null; }
+                catch (ElementNotAvailableException) { actual=previous=null; unchanged=false; }
             } while (wait.ElapsedMilliseconds<4000);
             if (actual==null || MatchesReplacement(actual,replacement)) throw new ReadbackUnavailableException();
+            if (unchanged && reads>=3) return null;
+            if (actual==original)
+                throw new InvalidOperationException("回填未生效，输入框仍是原稿。请点「复制」后手动粘贴。");
             throw new InvalidOperationException("读回内容与优化稿有差异。请先核对输入框，程序不会重复粘贴。");
         }
     }

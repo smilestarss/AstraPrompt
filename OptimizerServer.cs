@@ -287,7 +287,7 @@ namespace AstraPrompt
             if (serial==0)
             {
                 if (progress!=null) progress.Report(new Engine.RewriteProgress("正在启动优化服务"));
-                Call("initialize",new { clientInfo=new { name="astraprompt",version="0.1.8" } });
+                Call("initialize",new { clientInfo=new { name="astraprompt",version="0.1.9" } });
                 writer.WriteLine("{\"method\":\"initialized\",\"params\":{}}");
             }
             else progress.Report(new Engine.RewriteProgress("复用优化服务，正在新建临时会话"));
