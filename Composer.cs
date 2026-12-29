@@ -340,7 +340,7 @@ namespace AstraPrompt
                         {
                             if (current==original) return true;
                             // 上一次写入可能在校验超时后才显示。重试只复核，绝不追加一份。
-                            if (MatchesReplacement(current,replacement)) return false;
+                            if (ReplacementCheck.Matches(current,replacement)) return false;
                             throw new InvalidOperationException("原草稿已变化，已停止回填。编辑后的内容仍可复制。");
                         }
                     }
@@ -351,12 +351,15 @@ namespace AstraPrompt
             throw new InvalidOperationException("无法核对原输入框，请切回原聊天，点一下输入框后再点「采用」。");
         }
 
-        private void SendToEditor(Input[] keys)
+        internal bool WriteStarted { get; private set; }
+
+        private void SendToEditor(Input[] keys,bool writesText)
         {
             if (GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus)
                 throw new InvalidOperationException("输入框已失去焦点，请重新点击「采用」。");
             if (new[] {16,17,18,91,92}.Any(k => GetAsyncKeyState(k) < 0))
                 throw new InvalidOperationException("请松开修饰键，再试一次。");
+            if (writesText) WriteStarted=true;
             if (SendInput((uint)keys.Length,keys,Marshal.SizeOf(typeof(Input)))!=keys.Length)
                 throw new InvalidOperationException("Windows 未完整接收输入，请核对草稿。编辑稿仍可复制。");
         }
@@ -369,7 +372,7 @@ namespace AstraPrompt
                 new Input { type=keyboard, key=(ushort)key },
                 new Input { type=keyboard, key=(ushort)key, flags=keyUp },
                 new Input { type=keyboard, key=(ushort)Keys.ControlKey, flags=keyUp }
-            });
+            },key==Keys.V);
         }
 
         // 只提交一次 Unicode 输入，不发送 Enter、Tab 等控制键，也不在失败后重复粘贴。
@@ -382,7 +385,7 @@ namespace AstraPrompt
                 keys[2*i]=new Input {type=keyboard,scan=value[i],flags=unicode};
                 keys[2*i+1]=new Input {type=keyboard,scan=value[i],flags=unicode|keyUp};
             }
-            SendToEditor(keys);
+            SendToEditor(keys,true);
         }
 
         private bool? SelectedDraft(string original)
@@ -515,8 +518,10 @@ namespace AstraPrompt
                     "输入框不支持直接写入，剪贴板已保留。请使用「复制」。");
             var value=(ValuePattern)pattern;
             if (value.Current.IsReadOnly || Clean(value.Current.Value ?? "")!=original ||
+                (WriteStarted && SelectedDraft(original)==false) ||
                 GetForegroundWindow()!=Window || !Editor.Current.HasKeyboardFocus)
                 throw new InvalidOperationException("无法核对原输入框，已停止回填。");
+            WriteStarted=true;
             value.SetValue(replacement);
 
             // 长文重新布局时，文本和选区的无障碍信息可能分批更新。仅等待读回，不重复写入全文。
@@ -524,7 +529,7 @@ namespace AstraPrompt
             string observed=await ConfirmReplacement(replacement,original);
             if (initialId==Identity && GetForegroundWindow()==Window && Editor.Current.HasKeyboardFocus)
                 await CommitEditorChange(replacement,observed,markup);
-            return await ConfirmReplacement(replacement,original);
+            return await ConfirmReplacement(replacement,original,alreadyObserved:true);
         }
 
         private async Task CommitEditorChange(string replacement,string observed,bool markup)
@@ -535,7 +540,7 @@ namespace AstraPrompt
                 while (end>0 && "`*~ ".IndexOf(replacement[end])>=0) end--;
             if (end>0 && char.IsSurrogatePair(replacement,end-1)) end--;
             var suffix=replacement.Substring(end,char.IsSurrogatePair(replacement,end) ? 2 : 1);
-            if (suffix.Any(char.IsControl)) return;
+            if (suffix==replacement || suffix.Any(char.IsControl)) return;
             try
             {
                 var text=TextProvider;
@@ -551,7 +556,7 @@ namespace AstraPrompt
                     var selection=text.GetSelection();
                     if (selection.Length==1 && selection[0].GetText(-1)==suffix)
                     {
-                        if (ReadText()!=observed || SelectedDraft(suffix)!=true) return;
+                        if (!Reconnect() || ReadText()!=observed || SelectedDraft(suffix)!=true) return;
                         break;
                     }
                     if (wait.ElapsedMilliseconds>=1200) return;
@@ -564,13 +569,14 @@ namespace AstraPrompt
 
         internal async Task<string> Apply(string original, string replacement)
         {
+            WriteStarted=false;
             replacement=Clean(replacement);
             if (string.IsNullOrWhiteSpace(replacement)) throw new InvalidOperationException("优化稿为空，已停止回填。");
             if (replacement==original) throw new InvalidOperationException("优化稿和原文相同，无需替换。");
             bool needsWrite=await FocusOriginal(original,replacement);
             if (original.Contains("\uFFFC") || HasEmbeddedContent())
                 throw new InvalidOperationException("草稿含嵌入对象，请复制优化稿并手动保留引用。");
-            if (!needsWrite) return await ConfirmReplacement(replacement);
+            if (!needsWrite) return await ConfirmReplacement(replacement,original);
             bool? selected=await SelectDraft(original);
             uint prior=GetClipboardSequenceNumber();
             DataObject backup;
@@ -618,64 +624,58 @@ namespace AstraPrompt
             return await WriteWithoutClipboard(original,replacement,true);
         }
 
-        private static bool MatchesReplacement(string actual,string expected)
-        {
-            if (actual==expected) return true;
-            // Chromium 可能用不换行空格表示普通空格。保留空格数量、段落、标点和代码。
-            if (actual==null || actual.Length!=expected.Length) return false;
-            for (int i=0;i<actual.Length;i++)
-                if (actual[i]!=expected[i] && !(actual[i]=='\u00a0' && expected[i]==' ')) return false;
-            return true;
-        }
-
         internal sealed class ReadbackUnavailableException : InvalidOperationException
         {
             internal ReadbackUnavailableException() : base("暂时无法核对回填结果，请检查原输入框。") { }
         }
 
-        internal async Task<string> Recheck(string replacement)
+        internal async Task<string> Recheck(string original,string replacement)
         {
             await ActivateOriginal();
-            return await ConfirmReplacement(replacement);
+            return await ConfirmReplacement(replacement,original);
         }
 
         // 仅首次键入或粘贴可以返回 null，表示整个观察期原稿未变，可改用整框替换一次。
-        private async Task<string> ConfirmReplacement(string replacement,string original=null,bool allowWhole=false)
+        private async Task<string> ConfirmReplacement(string replacement,string original,bool allowWhole=false,bool alreadyObserved=false)
         {
-            string previous=null, previousId=null, actual=null;
-            bool unchanged=allowWhole && original!=null;
-            int reads=0;
+            var check=new ReplacementCheck(original,replacement,allowWhole,alreadyObserved);
             var wait=Stopwatch.StartNew();
-            do
+            while (true)
             {
                 await Task.Delay(100);
+                Composer source=null;
+                string actual=null;
+                bool focused=false;
                 try
                 {
-                    var source=FindOriginal(true);
+                    source=FindOriginal(true);
                     actual=source==null ? null : source.ReadText();
-                    if (unchanged)
-                    {
-                        unchanged=source!=null && actual==original && source.Identity==Identity &&
-                            GetForegroundWindow()==Window && source.Editor.Current.HasKeyboardFocus;
-                        if (unchanged) reads++;
-                    }
-                    if (actual!=null && actual==previous && source.Identity==previousId && MatchesReplacement(actual,replacement))
-                    {
+                    focused=allowWhole && source!=null && actual==original && source.Identity==Identity &&
+                        GetForegroundWindow()==Window && source.Editor.Current.HasKeyboardFocus &&
+                        source.SelectedDraft(original)!=false;
+                }
+                catch (ElementNotAvailableException) { source=null; actual=null; }
+                var state=check.Observe(wait.ElapsedMilliseconds,source==null ? null : source.Identity,actual,focused);
+                switch (state)
+                {
+                    case ReplacementCheck.Result.Wait: continue;
+                    case ReplacementCheck.Result.Confirmed:
                         Editor=source.Editor;
                         Thread=source.Thread;
                         Identity=source.Identity;
                         return actual;
-                    }
-                    previousId=source==null ? null : source.Identity;
-                    previous=actual;
+                    case ReplacementCheck.Result.TryWhole: return null;
+                    case ReplacementCheck.Result.Reverted:
+                        throw new InvalidOperationException("读回内容曾变化，随后回退到原稿。已停止写入，请核对后手动粘贴。");
+                    case ReplacementCheck.Result.Original:
+                        throw new InvalidOperationException("输入框仍是原稿。请点「复制」后手动粘贴。");
+                    case ReplacementCheck.Result.Different:
+                        string detail=actual.Length<replacement.Length ? "读回的文字比优化稿短" :
+                            actual.Length>replacement.Length ? "读回的文字比优化稿长" : "读回内容与优化稿有差异";
+                        throw new InvalidOperationException(detail+"。请核对原输入框，程序不会重复写入。");
+                    default: throw new ReadbackUnavailableException();
                 }
-                catch (ElementNotAvailableException) { actual=previous=null; unchanged=false; }
-            } while (wait.ElapsedMilliseconds<4000);
-            if (actual==null || MatchesReplacement(actual,replacement)) throw new ReadbackUnavailableException();
-            if (unchanged && reads>=3) return null;
-            if (actual==original)
-                throw new InvalidOperationException("回填未生效，输入框仍是原稿。请点「复制」后手动粘贴。");
-            throw new InvalidOperationException("读回内容与优化稿有差异。请先核对输入框，程序不会重复粘贴。");
+            }
         }
     }
 }

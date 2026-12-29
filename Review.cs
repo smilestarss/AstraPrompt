@@ -337,7 +337,7 @@ namespace AstraPrompt
             Say(recheck ? "正在重新核对原输入框，不会再次写入…" : "正在核对原输入框并回填编辑后的内容…");
             try
             {
-                var written=recheck ? await target.Recheck(result) : await target.Apply(original,result);
+                var written=recheck ? await target.Recheck(original,result) : await target.Apply(original,result);
                 if (Applied != null) Applied(original,written);
                 applying=false;
                 Close();
@@ -346,7 +346,7 @@ namespace AstraPrompt
             {
                 awaitingReadback=result;
                 Activate();
-                Say("暂时读不到原输入框。点「重新核对」只检查内容，不会重复粘贴。");
+                Say("暂时无法确认内容是否稳定。点「重新核对」只检查文字，不会重复写入。");
             }
             catch (System.Windows.Automation.ElementNotAvailableException)
             {
@@ -354,7 +354,13 @@ namespace AstraPrompt
                 Say("原输入框已刷新，编辑稿已保留。请返回原聊天后重试或复制。",true);
             }
             catch (Exception ex) { Activate(); Say(ex.Message,true); }
-            finally { applying=false; if (!IsDisposed) RefreshActions(); }
+            finally
+            {
+                // 即使只写入了一部分或恢复剪贴板时出错，再次点击也只核对同一份编辑稿。
+                if (target.WriteStarted) awaitingReadback=result;
+                applying=false;
+                if (!IsDisposed) RefreshActions();
+            }
         }
 
         internal static bool EditPreferences(Preferences p)

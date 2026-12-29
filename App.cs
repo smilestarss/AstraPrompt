@@ -9,6 +9,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 
+[assembly: System.Reflection.AssemblyFileVersion(AstraPrompt.App.Version)]
+
 namespace AstraPrompt
 {
     internal sealed class Badge : Form
@@ -364,6 +366,7 @@ namespace AstraPrompt
 
     internal static class App
     {
+        internal const string Version="0.1.10";
         [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr ctx);
         [STAThread]
         private static void Main()
